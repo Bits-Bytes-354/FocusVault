@@ -76,7 +76,7 @@ class FocusForegroundService : Service(), SensorEventListener {
                         )
                     if (!canDeferToAccessibility) {
                         val reason = if (allowlistActive && !FocusSessionCoordinator.accessibilityMonitoring) {
-                            "Strict App Lock requires Accessibility Service to permit Study Apps; session forfeited."
+                            "Strict App Lock requires Accessibility Service to permit Allowed Apps; session forfeited."
                         } else {
                             "Strict App Lock triggered: you left FocusVault during an active session."
                         }

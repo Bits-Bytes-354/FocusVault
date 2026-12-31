@@ -132,4 +132,10 @@ class WalletViewModel(application: Application) : AndroidViewModel(application) 
     fun clearStatusMessage() {
         _statusMessage.value = null
     }
+
+    fun grantQaTestCredits(amount: Double = 500.0) {
+        viewModelScope.launch {
+            repository.grantQaTestCredits(amount)
+        }
+    }
 }

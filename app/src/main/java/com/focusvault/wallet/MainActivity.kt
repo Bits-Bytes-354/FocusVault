@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccountBalanceWallet
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
@@ -40,6 +41,7 @@ import com.focusvault.wallet.service.FocusForegroundService
 import com.focusvault.wallet.service.FocusSessionCoordinator
 import com.focusvault.wallet.service.FocusSessionState
 import com.focusvault.wallet.ui.focus.FocusScreen
+import com.focusvault.wallet.ui.settings.SettingsScreen
 import com.focusvault.wallet.ui.theme.CharcoalSurface
 import com.focusvault.wallet.ui.theme.CrispWhite
 import com.focusvault.wallet.ui.theme.ElevatedSlate
@@ -57,7 +59,8 @@ private enum class FocusVaultTab(
 ) {
     WALLET(MainActivity.TAB_WALLET, "Wallet", Icons.Rounded.AccountBalanceWallet),
     FOCUS(MainActivity.TAB_FOCUS, "Focus", Icons.Rounded.Bolt),
-    VAULT(MainActivity.TAB_VAULT, "Vault", Icons.Rounded.Shield)
+    BLOCKER(MainActivity.TAB_BLOCKER, "Blocker", Icons.Rounded.Shield),
+    SETTINGS(MainActivity.TAB_SETTINGS, "Settings", Icons.Rounded.Settings)
 }
 
 class MainActivity : FragmentActivity() {
@@ -109,7 +112,8 @@ class MainActivity : FragmentActivity() {
 
         const val TAB_WALLET = "wallet"
         const val TAB_FOCUS = "focus"
-        const val TAB_VAULT = "vault"
+        const val TAB_BLOCKER = "blocker"
+        const val TAB_SETTINGS = "settings"
     }
 }
 
@@ -203,14 +207,19 @@ private fun FocusVaultRoot(
                     WalletScreen(
                         openQuickWithdrawSignal = openQuickWithdrawSignal,
                         onConsumeQuickWithdrawSignal = onConsumeQuickWithdraw,
-                        onNavigateToVault = { navigateToTab(FocusVaultTab.VAULT.route) }
+                        onNavigateToBlocker = { navigateToTab(FocusVaultTab.BLOCKER.route) }
                     )
                 }
                 composable(FocusVaultTab.FOCUS.route) {
                     FocusScreen()
                 }
-                composable(FocusVaultTab.VAULT.route) {
-                    VaultScreen()
+                composable(FocusVaultTab.BLOCKER.route) {
+                    VaultScreen(
+                        onNavigateToSettings = { navigateToTab(FocusVaultTab.SETTINGS.route) }
+                    )
+                }
+                composable(FocusVaultTab.SETTINGS.route) {
+                    SettingsScreen()
                 }
             }
         }

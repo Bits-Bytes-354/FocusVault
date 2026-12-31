@@ -173,7 +173,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
                 _feedbackMessage.value = "${row.appName} added to Vault."
             } else {
                 if (uiState.value.settingsLock.isActive) {
-                    _feedbackMessage.value = "Settings Lock is active: removing blocked apps is not allowed."
+                    _feedbackMessage.value = "Block Lock is active: removing blocked apps is not allowed."
                     return@launch
                 }
                 val blocked = walletRepo.getBlockedApp(row.packageName) ?: return@launch
@@ -197,7 +197,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             ) {
                 is OperationResult.Success -> {
                     app.feedbackManager.triggerDoublePulseHaptic()
-                    _feedbackMessage.value = "Settings Lock updated."
+                    _feedbackMessage.value = "Block Lock updated."
                 }
                 is OperationResult.Error -> {
                     _feedbackMessage.value = res.message
@@ -211,7 +211,7 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
             when (val res = walletRepo.unlockSettingsEarly()) {
                 is OperationResult.Success -> {
                     app.feedbackManager.triggerDoublePulseHaptic()
-                    _feedbackMessage.value = "Settings Lock removed."
+                    _feedbackMessage.value = "Block Lock removed."
                 }
                 is OperationResult.Error -> {
                     _feedbackMessage.value = res.message

@@ -148,7 +148,7 @@ class WalletRepository(
             transactionDao.insert(
                 TransactionEntity(
                     type = TransactionType.FEE_UNBLOCK_APP,
-                    title = "Early Settings Lock Buyout",
+                    title = "Early Block Lock Buyout",
                     amount = -fee,
                     timestamp = nowWall,
                     cardLast4 = null

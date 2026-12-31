@@ -1,16 +1,12 @@
 package com.focusvault.wallet.ui.vault
 
-import android.Manifest
-import android.os.Build
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -22,18 +18,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.ExpandLess
-import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -59,7 +54,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -71,13 +65,9 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.focusvault.wallet.BuildConfig
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.domain.EconomyCalculator
-import com.focusvault.wallet.domain.PermissionChecker
-import com.focusvault.wallet.domain.ProtectionStatus
 import com.focusvault.wallet.domain.SettingsLockPolicy
-import com.focusvault.wallet.service.MediaStopper
 import com.focusvault.wallet.ui.common.CachedAppIcon
 import com.focusvault.wallet.ui.theme.AmberGold
 import com.focusvault.wallet.ui.theme.CharcoalSurface
@@ -91,10 +81,9 @@ import com.focusvault.wallet.ui.theme.SlateMuted
 import com.focusvault.wallet.ui.theme.TabularNumericStyle
 import kotlin.math.round
 
-private enum class VaultTab { APPS, SETTINGS }
-
 @Composable
 fun VaultScreen(
+    onNavigateToSettings: () -> Unit,
     viewModel: VaultViewModel = viewModel()
 ) {
     val context = LocalContext.current
@@ -105,29 +94,13 @@ fun VaultScreen(
     val feedbackMessage by viewModel.feedbackMessage.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
 
-    var activeTab by remember { mutableStateOf(VaultTab.APPS) }
     var showLockDialog by remember { mutableStateOf(false) }
     var showEarlyUnlockDialog by remember { mutableStateOf(false) }
-    var hasNotificationAccess by remember {
-        mutableStateOf(PermissionChecker.hasNotificationAccess(context))
-    }
-    var showNotificationDisclosure by remember { mutableStateOf(false) }
-    var fallbackNoSession by remember {
-        mutableStateOf(MediaStopper.shouldFallbackWhenNoSession(context))
-    }
-
-    val notificationLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission()
-    ) {
-        viewModel.refreshProtectionStatus(context)
-    }
 
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshProtectionStatus(context)
-                hasNotificationAccess = PermissionChecker.hasNotificationAccess(context)
-                fallbackNoSession = MediaStopper.shouldFallbackWhenNoSession(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -150,155 +123,129 @@ fun VaultScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 16.dp, vertical = 14.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Minimal header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text(
-                        text = "App Vault",
-                        style = MaterialTheme.typography.headlineMedium,
-                        color = CrispWhite
-                    )
-                    Text(
-                        text = "${state.blockedCount} blocked • ${EconomyCalculator.formatCredits(state.wallet.blockListRemovalFee)} removal fee",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = SlateMuted
-                    )
-                }
-                if (BuildConfig.QA_MODE) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = ElevatedSlate,
-                        border = BorderStroke(1.dp, SlateBorder),
-                        modifier = Modifier.clickable { viewModel.grantQaTestCredits(500.0) }
+            Column {
+                Text(
+                    text = "App Blocker",
+                    style = MaterialTheme.typography.headlineMedium,
+                    color = CrispWhite
+                )
+                Text(
+                    text = "${state.blockedCount} blocked • ${EconomyCalculator.formatCredits(state.wallet.blockListRemovalFee)} removal fee",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SlateMuted
+                )
+            }
+
+            val status = state.protectionStatus
+            if (!status.accessibilityEnabled || !status.overlayGranted) {
+                Surface(
+                    color = AmberGold.copy(alpha = 0.10f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, AmberGold.copy(alpha = 0.35f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "+500 QA",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = EmeraldAccent,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        Icon(
+                            imageVector = Icons.Rounded.WarningAmber,
+                            contentDescription = null,
+                            tint = AmberGold,
+                            modifier = Modifier.size(16.dp)
                         )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Blocker paused — enable required permissions",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = AmberGold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(
+                            onClick = onNavigateToSettings,
+                            modifier = Modifier.height(30.dp)
+                        ) {
+                            Text(
+                                text = "Fix",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = AmberGold,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
                     }
                 }
             }
 
-            // Segmented switcher
-            SegmentedSwitcher(
-                selected = activeTab,
-                onSelect = { activeTab = it }
+            BlockLockCard(
+                lockState = state.settingsLock,
+                onOpenLockDialog = { showLockDialog = true },
+                onOpenEarlyUnlockDialog = { showEarlyUnlockDialog = true }
             )
 
-            if (activeTab == VaultTab.APPS) {
-                // Slim status strip — tap to open Settings
-                StatusStrip(
-                    settingsLock = state.settingsLock,
-                    hasNotificationAccess = hasNotificationAccess,
-                    status = state.protectionStatus,
-                    onClick = { activeTab = VaultTab.SETTINGS }
-                )
+            OutlinedTextField(
+                value = state.searchQuery,
+                onValueChange = { viewModel.updateSearchQuery(it) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = "Search apps",
+                        tint = SlateMuted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                placeholder = { Text("Search installed apps...", color = SlateMuted) },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = EmeraldAccent.copy(alpha = 0.6f),
+                    unfocusedBorderColor = SlateBorder,
+                    focusedContainerColor = CharcoalSurface,
+                    unfocusedContainerColor = CharcoalSurface,
+                    focusedTextColor = CrispWhite,
+                    unfocusedTextColor = CrispWhite
+                ),
+                modifier = Modifier.fillMaxWidth()
+            )
 
-                OutlinedTextField(
-                    value = state.searchQuery,
-                    onValueChange = { viewModel.updateSearchQuery(it) },
-                    leadingIcon = {
-                        Icon(
-                            imageVector = Icons.Rounded.Search,
-                            contentDescription = "Search apps",
-                            tint = SlateMuted,
-                            modifier = Modifier.size(18.dp)
-                        )
-                    },
-                    placeholder = { Text("Search installed apps...", color = SlateMuted) },
-                    singleLine = true,
-                    shape = RoundedCornerShape(14.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = EmeraldAccent.copy(alpha = 0.6f),
-                        unfocusedBorderColor = SlateBorder,
-                        focusedContainerColor = CharcoalSurface,
-                        unfocusedContainerColor = CharcoalSurface,
-                        focusedTextColor = CrispWhite,
-                        unfocusedTextColor = CrispWhite
-                    ),
-                    modifier = Modifier.fillMaxWidth()
-                )
-
-                if (state.isLoadingApps) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center
-                    ) {
-                        CircularProgressIndicator(color = EmeraldAccent)
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text("Scanning installed apps...", color = SlateMuted)
-                    }
-                } else {
-                    LazyColumn(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .weight(1f),
-                        contentPadding = PaddingValues(vertical = 2.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        items(
-                            items = state.apps,
-                            key = { it.packageName },
-                            contentType = { "app_row" }
-                        ) { row ->
-                            VaultAppItemRow(
-                                row = row,
-                                settingsLocked = state.settingsLock.isActive,
-                                onToggle = { checked -> viewModel.onToggleBlock(row, checked) },
-                                onEditRate = { viewModel.openRateEditor(row) }
-                            )
-                        }
-                        item { Spacer(modifier = Modifier.height(8.dp)) }
-                    }
-                }
-            } else {
-                SettingsTabContent(
+            if (state.isLoadingApps) {
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
-                    lockState = state.settingsLock,
-                    hasNotificationAccess = hasNotificationAccess,
-                    fallbackNoSession = fallbackNoSession,
-                    status = state.protectionStatus,
-                    onToggleFallbackNoSession = { enabled ->
-                        MediaStopper.setFallbackWhenNoSession(context, enabled)
-                        fallbackNoSession = enabled
-                    },
-                    onOpenLockDialog = { showLockDialog = true },
-                    onOpenEarlyUnlockDialog = { showEarlyUnlockDialog = true },
-                    onRequestNotificationAccess = { showNotificationDisclosure = true },
-                    onOpenAppInfo = { context.startActivity(PermissionChecker.appInfoSettingsIntent(context)) },
-                    onGrantAccessibility = {
-                        context.startActivity(PermissionChecker.accessibilitySettingsIntent())
-                    },
-                    onGrantOverlay = {
-                        context.startActivity(PermissionChecker.overlaySettingsIntent(context))
-                    },
-                    onGrantBattery = {
-                        context.startActivity(PermissionChecker.batteryOptimizationIntent(context))
-                    },
-                    onGrantDeviceAdmin = {
-                        context.startActivity(PermissionChecker.deviceAdminIntent(context))
-                    },
-                    onGrantNotifications = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                            notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center
+                ) {
+                    CircularProgressIndicator(color = EmeraldAccent)
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Text("Scanning installed apps...", color = SlateMuted)
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(vertical = 2.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    items(
+                        items = state.apps,
+                        key = { it.packageName },
+                        contentType = { "app_row" }
+                    ) { row ->
+                        VaultAppItemRow(
+                            row = row,
+                            settingsLocked = state.settingsLock.isActive,
+                            onToggle = { checked -> viewModel.onToggleBlock(row, checked) },
+                            onEditRate = { viewModel.openRateEditor(row) }
+                        )
                     }
-                )
+                    item { Spacer(modifier = Modifier.height(8.dp)) }
+                }
             }
         }
     }
@@ -316,7 +263,7 @@ fun VaultScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Removing an app from your Vault costs a friction fee of ${EconomyCalculator.formatCredits(fee)}.",
+                        text = "Removing an app from your Blocked apps list costs a friction fee of ${EconomyCalculator.formatCredits(fee)}.",
                         color = SlateMuted
                     )
                     Text(
@@ -359,50 +306,14 @@ fun VaultScreen(
         )
     }
 
-    // Settings Lock / Tighten Dialog
+    // Block Lock / Tighten Dialog
     if (showLockDialog) {
-        SettingsLockDialog(
+        BlockLockDialog(
             current = state.settingsLock,
             onDismiss = { showLockDialog = false },
             onConfirm = { lockedUntilWallMs, allowEarlyUnlock, fee ->
                 showLockDialog = false
                 viewModel.enableOrTightenLock(lockedUntilWallMs, allowEarlyUnlock, fee)
-            }
-        )
-    }
-
-    // Notification Access Disclosure Dialog
-    if (showNotificationDisclosure) {
-        AlertDialog(
-            onDismissRequest = { showNotificationDisclosure = false },
-            containerColor = CharcoalSurface,
-            titleContentColor = CrispWhite,
-            textContentColor = CrispWhite,
-            title = { Text("Notification Access") },
-            text = {
-                Text(
-                    text = "Grant Notification Access so FocusVault pauses ONLY the blocked app. If you skip this, FocusVault falls back to pausing ALL playing audio (including music or podcasts).",
-                    color = SlateMuted
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showNotificationDisclosure = false
-                        context.startActivity(PermissionChecker.notificationListenerSettingsIntent())
-                    },
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = EmeraldAccent,
-                        contentColor = ObsidianBg
-                    )
-                ) {
-                    Text("Continue to Settings")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showNotificationDisclosure = false }) {
-                    Text("Keep Fallback", color = CrispWhite)
-                }
             }
         )
     }
@@ -416,7 +327,7 @@ fun VaultScreen(
             containerColor = CharcoalSurface,
             titleContentColor = CrispWhite,
             textContentColor = CrispWhite,
-            title = { Text("Unlock Settings Early?") },
+            title = { Text("Unlock Block Lock Early?") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
@@ -425,7 +336,7 @@ fun VaultScreen(
                         color = AmberGold
                     )
                     Text(
-                        text = "This removes the Settings Lock only. Normal per-app removal fees still apply separately if you remove an app.",
+                        text = "Removes Block Lock only; per-app removal fees still apply separately.",
                         color = SlateMuted
                     )
                     Text(
@@ -463,388 +374,109 @@ fun VaultScreen(
 }
 
 @Composable
-private fun SegmentedSwitcher(
-    selected: VaultTab,
-    onSelect: (VaultTab) -> Unit
+private fun BlockLockCard(
+    lockState: SettingsLockUiState,
+    onOpenLockDialog: () -> Unit,
+    onOpenEarlyUnlockDialog: () -> Unit
 ) {
     Surface(
         color = CharcoalSurface,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(16.dp),
         border = BorderStroke(1.dp, SlateBorder),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Row(modifier = Modifier.padding(3.dp)) {
-            VaultTab.entries.forEach { tab ->
-                val isSelected = tab == selected
-                Surface(
-                    color = if (isSelected) ElevatedSlate else Color.Transparent,
-                    shape = RoundedCornerShape(9.dp),
-                    modifier = Modifier
-                        .weight(1f)
-                        .clickable { onSelect(tab) }
-                ) {
-                    Text(
-                        text = if (tab == VaultTab.APPS) "Apps" else "Settings",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isSelected) CrispWhite else SlateMuted,
-                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                        textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-                        modifier = Modifier.padding(vertical = 9.dp)
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun StatusStrip(
-    settingsLock: SettingsLockUiState,
-    hasNotificationAccess: Boolean,
-    status: ProtectionStatus,
-    onClick: () -> Unit
-) {
-    val grantedCount = listOf(
-        status.accessibilityEnabled,
-        status.overlayGranted,
-        status.batteryOptimizationIgnored,
-        status.deviceAdminEnabled,
-        status.notificationsGranted
-    ).count { it }
-    Surface(
-        color = CharcoalSurface,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, SlateBorder),
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-    ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 9.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            StatusPill(
-                text = if (settingsLock.isActive) "Locked" else "Unlocked",
-                positive = !settingsLock.isActive
-            )
-            StatusPill(
-                text = if (hasNotificationAccess) "Targeted" else "Fallback",
-                positive = hasNotificationAccess
-            )
-            StatusPill(text = "Protection $grantedCount/5", positive = grantedCount == 5)
-            Spacer(modifier = Modifier.weight(1f))
-            Icon(
-                imageVector = Icons.Rounded.ChevronRight,
-                contentDescription = null,
-                tint = SlateMuted,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-    }
-}
-
-@Composable
-private fun StatusPill(text: String, positive: Boolean) {
-    Surface(
-        color = ElevatedSlate,
-        shape = RoundedCornerShape(8.dp)
-    ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.labelMedium,
-            color = if (positive) EmeraldAccent else SlateMuted,
-            maxLines = 1,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-        )
-    }
-}
-
-@Composable
-private fun SettingsTabContent(
-    modifier: Modifier,
-    lockState: SettingsLockUiState,
-    hasNotificationAccess: Boolean,
-    fallbackNoSession: Boolean,
-    status: ProtectionStatus,
-    onToggleFallbackNoSession: (Boolean) -> Unit,
-    onOpenLockDialog: () -> Unit,
-    onOpenEarlyUnlockDialog: () -> Unit,
-    onRequestNotificationAccess: () -> Unit,
-    onOpenAppInfo: () -> Unit,
-    onGrantAccessibility: () -> Unit,
-    onGrantOverlay: () -> Unit,
-    onGrantBattery: () -> Unit,
-    onGrantDeviceAdmin: () -> Unit,
-    onGrantNotifications: () -> Unit
-) {
-    LazyColumn(
-        modifier = modifier,
-        contentPadding = PaddingValues(vertical = 2.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        item {
-            SettingsGroup(title = "Vault Lock") {
-                SettingsRow(
-                    title = "Settings Lock",
-                    subtitle = if (lockState.isActive) {
-                        "Locked • ${formatRemainingDuration(lockState.remainingMillis)}"
-                    } else {
-                        "Unlocked"
-                    },
-                    actionText = when {
-                        !lockState.isActive -> "Lock"
-                        lockState.allowEarlyUnlock -> "Unlock"
-                        else -> "Manage"
-                    },
-                    onAction = {
-                        if (lockState.isActive && lockState.allowEarlyUnlock) {
-                            onOpenEarlyUnlockDialog()
-                        } else {
-                            onOpenLockDialog()
-                        }
-                    }
-                )
-            }
-        }
-
-        item {
-            SettingsGroup(title = "Media Blocking") {
-                SettingsRow(
-                    title = "Notification Access",
-                    subtitle = if (hasNotificationAccess) {
-                        "Targeted • pauses only the blocked app"
-                    } else {
-                        "Fallback: pauses all audio"
-                    },
-                    statusPositive = hasNotificationAccess,
-                    actionText = if (hasNotificationAccess) "Manage" else "Enable",
-                    onAction = onRequestNotificationAccess
-                )
-                HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
-                SettingsToggleRow(
-                    title = "Pause all audio if no media session",
-                    checked = fallbackNoSession,
-                    onCheckedChange = onToggleFallbackNoSession
-                )
-                HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
-                SetupHelpRow(onOpenAppInfo = onOpenAppInfo)
-            }
-        }
-
-        item {
-            SettingsGroup(title = "App Protection") {
-                SettingsRow(
-                    title = "Accessibility Service",
-                    subtitle = "Instant app launch interception",
-                    granted = status.accessibilityEnabled,
-                    onClick = onGrantAccessibility
-                )
-                HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
-                SettingsRow(
-                    title = "Display Over Other Apps",
-                    subtitle = "Lock screen overlay support",
-                    granted = status.overlayGranted,
-                    onClick = onGrantOverlay
-                )
-                HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
-                SettingsRow(
-                    title = "Battery Exemption",
-                    subtitle = "Keeps blocker & timer alive",
-                    granted = status.batteryOptimizationIgnored,
-                    onClick = onGrantBattery
-                )
-                HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
-                SettingsRow(
-                    title = "Uninstall Lock (Device Admin)",
-                    subtitle = "Optional anti-uninstall guard",
-                    granted = status.deviceAdminEnabled,
-                    onClick = onGrantDeviceAdmin
-                )
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                    HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
-                    SettingsRow(
-                        title = "Timer Notifications",
-                        subtitle = "Shows live focus countdown",
-                        granted = status.notificationsGranted,
-                        onClick = onGrantNotifications
-                    )
-                }
-            }
-        }
-        item { Spacer(modifier = Modifier.height(8.dp)) }
-    }
-}
-
-@Composable
-private fun SettingsGroup(
-    title: String,
-    content: @Composable ColumnScope.() -> Unit
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelMedium,
-            color = SlateMuted,
-            modifier = Modifier.padding(horizontal = 4.dp)
-        )
-        Surface(
-            color = CharcoalSurface,
-            shape = RoundedCornerShape(16.dp),
-            border = BorderStroke(1.dp, SlateBorder),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(content = content)
-        }
-    }
-}
-
-@Composable
-private fun SettingsRow(
-    title: String,
-    subtitle: String,
-    granted: Boolean? = null,
-    statusPositive: Boolean = false,
-    actionText: String? = null,
-    onAction: (() -> Unit)? = null,
-    onClick: (() -> Unit)? = null
-) {
-    val clickModifier = if (onClick != null) {
-        Modifier.clickable(onClick = onClick)
-    } else {
-        Modifier
-    }
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .then(clickModifier)
-            .padding(horizontal = 14.dp, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.bodyLarge,
-                color = CrispWhite
-            )
-            Text(
-                text = subtitle,
-                style = MaterialTheme.typography.bodyMedium,
-                color = SlateMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-        if (granted != null) {
-            Spacer(modifier = Modifier.width(8.dp))
-            StatusPill(
-                text = if (granted) "Granted" else "Missing",
-                positive = granted
-            )
-            if (!granted) {
-                Icon(
-                    imageVector = Icons.Rounded.ChevronRight,
-                    contentDescription = null,
-                    tint = SlateMuted,
-                    modifier = Modifier.size(16.dp)
-                )
-            }
-        } else if (actionText != null && onAction != null) {
-            Spacer(modifier = Modifier.width(8.dp))
-            TextButton(
-                onClick = onAction,
-                modifier = Modifier.height(34.dp)
-            ) {
-                Text(
-                    text = actionText,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (statusPositive) SlateMuted else EmeraldAccent
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SettingsToggleRow(
-    title: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            color = CrispWhite,
-            modifier = Modifier.weight(1f)
-        )
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ObsidianBg,
-                checkedTrackColor = EmeraldAccent
-            )
-        )
-    }
-}
-
-@Composable
-private fun SetupHelpRow(onOpenAppInfo: () -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val manufacturer = Build.MANUFACTURER.lowercase()
-    val restrictedSteps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-        "Android 13+ sideloaded Restricted Settings: try turning on Accessibility / Notification Access → open App Info → tap the ⋮ menu → Allow restricted settings → go back and toggle it on."
-    } else {
-        "Restricted Settings mainly applies to Android 13+ sideloaded installs."
-    }
-    val brandBatterySteps = when {
-        manufacturer in setOf("oneplus", "oppo", "realme") ->
-            "OnePlus / OPPO / realme: Allow background activity, Allow auto-launch, Lock in Recents, and disable \"Pause app activity if unused\"."
-        manufacturer in setOf("xiaomi", "redmi", "poco") ->
-            "Xiaomi / Redmi / POCO: Enable Autostart and set Battery saver to \"No restrictions\"."
-        manufacturer == "samsung" ->
-            "Samsung: Set Battery to \"Unrestricted\" and add FocusVault to \"Never sleeping apps\"."
-        else ->
-            "Pixel / others: Set Battery to \"Unrestricted\"."
-    }
-
-    Column {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = !expanded }
-                .padding(horizontal = 14.dp, vertical = 11.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Setup help (Restricted settings & Battery)",
-                style = MaterialTheme.typography.bodyLarge,
-                color = CrispWhite,
-                modifier = Modifier.weight(1f)
-            )
-            Icon(
-                imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                contentDescription = null,
-                tint = SlateMuted
-            )
-        }
-        if (expanded) {
-            Column(
-                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .background(ElevatedSlate),
+                contentAlignment = Alignment.Center
             ) {
-                Text(text = restrictedSteps, style = MaterialTheme.typography.bodySmall, color = SlateMuted)
-                Text(text = brandBatterySteps, style = MaterialTheme.typography.bodySmall, color = SlateMuted)
-                TextButton(onClick = onOpenAppInfo) {
-                    Text("Open App Info", color = EmeraldAccent)
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = if (lockState.isActive) EmeraldAccent else SlateMuted,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Block Lock",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CrispWhite
+                    )
+                    if (lockState.isActive) {
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            color = EmeraldAccent.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(6.dp)
+                        ) {
+                            Text(
+                                text = "Locked • ${formatRemainingDuration(lockState.remainingMillis)}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldAccent,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
+                        }
+                    }
+                }
+                Text(
+                    text = "Stops unblocking apps or lowering rates for up to 10 days.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SlateMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            if (lockState.isActive) {
+                TextButton(
+                    onClick = onOpenLockDialog,
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text(
+                        text = "Manage",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = EmeraldAccent
+                    )
+                }
+                if (lockState.allowEarlyUnlock) {
+                    TextButton(
+                        onClick = onOpenEarlyUnlockDialog,
+                        modifier = Modifier.height(34.dp)
+                    ) {
+                        Text(
+                            text = "Unlock",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = SlateMuted
+                        )
+                    }
+                }
+            } else {
+                Button(
+                    onClick = onOpenLockDialog,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = ElevatedSlate,
+                        contentColor = EmeraldAccent
+                    ),
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Text(
+                        text = "Lock",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = EmeraldAccent,
+                        fontWeight = FontWeight.SemiBold
+                    )
                 }
             }
         }
@@ -864,7 +496,7 @@ private fun formatRemainingDuration(millis: Long): String {
 }
 
 @Composable
-private fun SettingsLockDialog(
+private fun BlockLockDialog(
     current: SettingsLockUiState,
     onDismiss: () -> Unit,
     onConfirm: (lockedUntilWallMs: Long, allowEarlyUnlock: Boolean, fee: Double) -> Unit
@@ -907,7 +539,7 @@ private fun SettingsLockDialog(
         containerColor = CharcoalSurface,
         titleContentColor = CrispWhite,
         textContentColor = CrispWhite,
-        title = { Text(if (current.isActive) "Tighten / Extend Lock" else "Lock Settings") },
+        title = { Text(if (current.isActive) "Tighten / Extend Block Lock" else "Enable Block Lock") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
@@ -1072,7 +704,7 @@ private fun RateEditorDialog(
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
                     text = if (settingsLocked) {
-                        "Settings Lock is active: rate can only be raised."
+                        "Block Lock is active: rate can only be raised."
                     } else {
                         "Set how many credits 1 minute of ${app.appName} costs."
                     },

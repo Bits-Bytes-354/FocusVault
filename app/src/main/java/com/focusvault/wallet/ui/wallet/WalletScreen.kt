@@ -61,6 +61,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.focusvault.wallet.BuildConfig
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.data.local.entity.TransactionEntity
 import com.focusvault.wallet.data.local.entity.TransactionType
@@ -88,7 +89,7 @@ import java.util.Locale
 fun WalletScreen(
     openQuickWithdrawSignal: Boolean,
     onConsumeQuickWithdrawSignal: () -> Unit,
-    onNavigateToVault: () -> Unit,
+    onNavigateToBlocker: () -> Unit,
     viewModel: WalletViewModel = viewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
@@ -149,17 +150,38 @@ fun WalletScreen(
                             color = SlateMuted
                         )
                     }
-                    Surface(
-                        color = ElevatedSlate,
-                        shape = CircleShape,
-                        border = androidx.compose.foundation.BorderStroke(1.dp, SlateBorder)
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Text(
-                            text = "100% OFFLINE",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = EmeraldAccent,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        )
+                        if (BuildConfig.QA_MODE) {
+                            Surface(
+                                color = ElevatedSlate,
+                                shape = CircleShape,
+                                border = androidx.compose.foundation.BorderStroke(1.dp, SlateBorder),
+                                modifier = Modifier.clickable { viewModel.grantQaTestCredits(500.0) }
+                            ) {
+                                Text(
+                                    text = "+500 QA",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = EmeraldAccent,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+                        Surface(
+                            color = ElevatedSlate,
+                            shape = CircleShape,
+                            border = androidx.compose.foundation.BorderStroke(1.dp, SlateBorder)
+                        ) {
+                            Text(
+                                text = "100% OFFLINE",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = EmeraldAccent,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                            )
+                        }
                     }
                 }
             }
@@ -340,13 +362,13 @@ fun WalletScreen(
                             )
                             Spacer(modifier = Modifier.height(8.dp))
                             Text(
-                                text = "Your Vault blocklist is empty",
+                                text = "Your Blocked apps list is empty",
                                 style = MaterialTheme.typography.titleMedium,
                                 color = CrispWhite
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Add distracting apps in the Vault tab first.",
+                                text = "Add distracting apps in the Blocker tab first.",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = SlateMuted
                             )
@@ -354,14 +376,14 @@ fun WalletScreen(
                             Button(
                                 onClick = {
                                     showAppPickerSheet = false
-                                    onNavigateToVault()
+                                    onNavigateToBlocker()
                                 },
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = EmeraldAccent,
                                     contentColor = ObsidianBg
                                 )
                             ) {
-                                Text("Go to Vault", fontWeight = FontWeight.Bold)
+                                Text("Go to Blocker", fontWeight = FontWeight.Bold)
                             }
                         }
                     }

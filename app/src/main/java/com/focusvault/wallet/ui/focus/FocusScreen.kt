@@ -28,6 +28,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
@@ -38,6 +39,7 @@ import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -158,7 +160,7 @@ fun FocusScreen(
                         color = CrispWhite
                     )
                     Text(
-                        text = "Earn credits with monotonic uptime lock",
+                        text = "Earn credits while staying off distracting apps",
                         style = MaterialTheme.typography.bodyMedium,
                         color = SlateMuted
                     )
@@ -190,10 +192,17 @@ fun FocusScreen(
                         estimatedPayout = estimatedPayout,
                         strictAppLock = strictAppLock,
                         motionDetection = motionDetection,
-                        studyAppCount = allowedApps.size,
+                        allowedApps = allowedApps,
+                        settingsLockActive = settingsLockActive,
+                        accessibilityEnabled = accessibilityEnabled,
                         onSelectMinutes = { viewModel.selectMinutes(it) },
                         onToggleStrictAppLock = { viewModel.setStrictAppLock(it) },
                         onToggleMotionDetection = { viewModel.setMotionDetection(it) },
+                        onOpenAllowedAppsPicker = {
+                            pickerQuery = ""
+                            pickerMessage = null
+                            showAllowedAppPicker = true
+                        },
                         onStartSession = { requestStartSession() }
                     )
                 }
@@ -229,19 +238,19 @@ fun FocusScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(20.dp))
+            if (sessionState is FocusSessionState.Running) {
+                Spacer(modifier = Modifier.height(12.dp))
+                AllowedAppsConfigCard(
+                    allowedApps = allowedApps,
+                    strictAppLock = strictAppLock,
+                    isSessionRunning = true,
+                    settingsLockActive = settingsLockActive,
+                    accessibilityEnabled = accessibilityEnabled,
+                    onOpenPicker = {}
+                )
+            }
 
-            AllowedStudyAppsCard(
-                allowedApps = allowedApps,
-                isSessionRunning = sessionState is FocusSessionState.Running,
-                settingsLockActive = settingsLockActive,
-                accessibilityEnabled = accessibilityEnabled,
-                onOpenPicker = {
-                    pickerQuery = ""
-                    pickerMessage = null
-                    showAllowedAppPicker = true
-                }
-            )
+            Spacer(modifier = Modifier.height(20.dp))
         }
     }
 
@@ -285,7 +294,7 @@ fun FocusScreen(
             title = { Text("Accessibility Service Required") },
             text = {
                 Text(
-                    text = "Study Apps are selected, but the Accessibility Service is OFF. Android cannot report which external app you open without it, so leaving FocusVault will forfeit the session. Enable Accessibility in the Vault tab to allow study apps.",
+                    text = "Allowed Apps are selected, but the Accessibility Service is OFF. Android cannot report which external app you open without it, so leaving FocusVault will forfeit the session. Enable Accessibility in the Settings tab to allow allowed apps.",
                     color = SlateMuted
                 )
             },
@@ -326,11 +335,13 @@ fun FocusScreen(
             onMessageChange = { pickerMessage = it },
             onPickApp = { pkg ->
                 if (pkg in blockedPackages) {
-                    pickerMessage = "Already in your Vault blocklist — remove it from Vault first."
+                    pickerMessage = "Already in your App Blocker list — remove it from Blocker first."
                 } else if (viewModel.addAllowedApp(pkg)) {
                     pickerMessage = null
+                } else if (settingsLockActive) {
+                    pickerMessage = "Block Lock is active — you can remove apps but not add new ones."
                 } else {
-                    pickerMessage = "Could not add app (limit ${DeepFocusAllowlist.MAX_ALLOWED_APPS} or Settings Lock active)."
+                    pickerMessage = "Could not add app (limit ${DeepFocusAllowlist.MAX_ALLOWED_APPS} apps)."
                 }
             },
             onRemoveApp = { pkg -> viewModel.removeAllowedApp(pkg) },
@@ -345,10 +356,13 @@ private fun IdleFocusContent(
     estimatedPayout: Double,
     strictAppLock: Boolean,
     motionDetection: Boolean,
-    studyAppCount: Int,
+    allowedApps: Set<String>,
+    settingsLockActive: Boolean,
+    accessibilityEnabled: Boolean,
     onSelectMinutes: (Int) -> Unit,
     onToggleStrictAppLock: (Boolean) -> Unit,
     onToggleMotionDetection: (Boolean) -> Unit,
+    onOpenAllowedAppsPicker: () -> Unit,
     onStartSession: () -> Unit
 ) {
     // Radial Dial Display
@@ -468,25 +482,50 @@ private fun IdleFocusContent(
 
     Spacer(modifier = Modifier.height(10.dp))
 
-    // Anti-Cheat Toggles
-    AntiCheatToggleCard(
+    // Session Guard Configuration
+    FocusConfigCard(
         icon = Icons.Rounded.PhonelinkLock,
         title = "Strict App Lock",
-        subtitle = if (studyAppCount > 0) {
-            "Leaving for any app except your study apps forfeits credits."
+        subtitle = if (allowedApps.isNotEmpty()) {
+            "Leaving for any app except your allowed apps forfeits credits."
         } else {
             "Leaving the Focus screen or app cancels the session and forfeits pending credits."
         },
-        checked = strictAppLock,
-        onCheckedChange = onToggleStrictAppLock
+        trailing = {
+            Switch(
+                checked = strictAppLock,
+                onCheckedChange = onToggleStrictAppLock,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ObsidianBg,
+                    checkedTrackColor = EmeraldAccent
+                )
+            )
+        }
     )
     Spacer(modifier = Modifier.height(10.dp))
-    AntiCheatToggleCard(
+    FocusConfigCard(
         icon = Icons.Rounded.Sensors,
         title = "Motion Detection",
         subtitle = "Accelerometer detects phone pickup/movement and warns for 5s before forfeiting.",
-        checked = motionDetection,
-        onCheckedChange = onToggleMotionDetection
+        trailing = {
+            Switch(
+                checked = motionDetection,
+                onCheckedChange = onToggleMotionDetection,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = ObsidianBg,
+                    checkedTrackColor = EmeraldAccent
+                )
+            )
+        }
+    )
+    Spacer(modifier = Modifier.height(10.dp))
+    AllowedAppsConfigCard(
+        allowedApps = allowedApps,
+        strictAppLock = strictAppLock,
+        isSessionRunning = false,
+        settingsLockActive = settingsLockActive,
+        accessibilityEnabled = accessibilityEnabled,
+        onOpenPicker = onOpenAllowedAppsPicker
     )
 
     Spacer(modifier = Modifier.height(22.dp))
@@ -517,12 +556,12 @@ private fun IdleFocusContent(
 }
 
 @Composable
-private fun AntiCheatToggleCard(
+private fun FocusConfigCard(
     icon: ImageVector,
     title: String,
     subtitle: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit
+    dimmed: Boolean = false,
+    trailing: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -540,23 +579,71 @@ private fun AntiCheatToggleCard(
                 .background(ElectricBlue.copy(alpha = 0.14f)),
             contentAlignment = Alignment.Center
         ) {
-            Icon(imageVector = icon, contentDescription = null, tint = ElectricBlue)
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = if (dimmed) SlateMuted else ElectricBlue
+            )
         }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(text = title, style = MaterialTheme.typography.titleMedium, color = CrispWhite)
-            Text(text = subtitle, style = MaterialTheme.typography.bodyMedium, color = SlateMuted)
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = if (dimmed) SlateMuted else CrispWhite
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodyMedium,
+                color = SlateMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
         Spacer(modifier = Modifier.width(8.dp))
-        Switch(
-            checked = checked,
-            onCheckedChange = onCheckedChange,
-            colors = SwitchDefaults.colors(
-                checkedThumbColor = ObsidianBg,
-                checkedTrackColor = EmeraldAccent
-            )
-        )
+        trailing()
     }
+}
+
+@Composable
+private fun AllowedAppsConfigCard(
+    allowedApps: Set<String>,
+    strictAppLock: Boolean,
+    isSessionRunning: Boolean,
+    settingsLockActive: Boolean,
+    accessibilityEnabled: Boolean,
+    onOpenPicker: () -> Unit
+) {
+    val canEdit = strictAppLock && !isSessionRunning
+    val subtitle = when {
+        isSessionRunning -> "Locked during active session"
+        !strictAppLock -> "Enable Strict App Lock to pick apps"
+        settingsLockActive ->
+            "${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS} selected • Block Lock: removals only"
+        !accessibilityEnabled && allowedApps.isNotEmpty() ->
+            "${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS} selected • Accessibility OFF"
+        else ->
+            "${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS} selected • Home launcher always allowed"
+    }
+    FocusConfigCard(
+        icon = Icons.Rounded.Apps,
+        title = "Allowed Apps",
+        subtitle = subtitle,
+        dimmed = !canEdit,
+        trailing = {
+            TextButton(
+                onClick = onOpenPicker,
+                enabled = canEdit,
+                modifier = Modifier.height(34.dp)
+            ) {
+                Text(
+                    text = if (allowedApps.isEmpty()) "Add" else "Edit",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (canEdit) EmeraldAccent else SlateMuted
+                )
+            }
+        }
+    )
 }
 
 @Composable
@@ -815,79 +902,6 @@ private fun ForfeitedFocusContent(
 }
 
 @Composable
-private fun AllowedStudyAppsCard(
-    allowedApps: Set<String>,
-    isSessionRunning: Boolean,
-    settingsLockActive: Boolean,
-    accessibilityEnabled: Boolean,
-    onOpenPicker: () -> Unit
-) {
-    val atLimit = allowedApps.size >= DeepFocusAllowlist.MAX_ALLOWED_APPS
-    val disabledReason = when {
-        isSessionRunning -> "Editing is disabled while a Deep Focus session is running."
-        settingsLockActive -> "Editing is disabled while Settings Lock is active."
-        atLimit -> "5/5 limit reached. Remove an app in Edit to add another."
-        else -> null
-    }
-
-    Surface(
-        color = CharcoalSurface,
-        shape = RoundedCornerShape(16.dp),
-        border = androidx.compose.foundation.BorderStroke(1.dp, SlateBorder),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Study Apps",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = CrispWhite
-                    )
-                    Text(
-                        text = "${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS} • Home launcher excluded from limit",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = SlateMuted
-                    )
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    allowedApps.sorted().take(DeepFocusAllowlist.MAX_ALLOWED_APPS).forEach { pkg ->
-                        CachedAppIcon(packageName = pkg, contentDescription = null, size = 24.dp)
-                    }
-                    Spacer(modifier = Modifier.width(4.dp))
-                    TextButton(
-                        onClick = onOpenPicker,
-                        enabled = disabledReason == null,
-                        modifier = Modifier.height(32.dp)
-                    ) {
-                        Text(
-                            text = if (allowedApps.isEmpty()) "Add" else "Edit",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = if (disabledReason == null) EmeraldAccent else SlateMuted
-                        )
-                    }
-                }
-            }
-            if (disabledReason != null) {
-                Text(text = disabledReason, style = MaterialTheme.typography.bodySmall, color = AmberGold)
-            } else if (allowedApps.isNotEmpty() && !accessibilityEnabled) {
-                Text(
-                    text = "Accessibility Service is OFF — study app switching cannot be detected.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = AmberGold
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun AllowedAppPickerDialog(
     installedApps: List<InstalledAppInfo>,
     allowedApps: Set<String>,
@@ -917,7 +931,7 @@ private fun AllowedAppPickerDialog(
         containerColor = CharcoalSurface,
         titleContentColor = CrispWhite,
         textContentColor = CrispWhite,
-        title = { Text("Study Apps (${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS})") },
+        title = { Text("Allowed Apps (${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS})") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (message != null) {
@@ -1006,7 +1020,7 @@ private fun AllowedAppPickerDialog(
                                     .clip(RoundedCornerShape(10.dp))
                                     .clickable {
                                         if (inVault) {
-                                            onMessageChange("Already in your Vault blocklist — remove it from Vault first.")
+                                            onMessageChange("Already in your App Blocker list — remove it from Blocker first.")
                                         } else {
                                             onPickApp(info.packageName)
                                         }
@@ -1030,7 +1044,7 @@ private fun AllowedAppPickerDialog(
                                     )
                                     if (inVault) {
                                         Text(
-                                            text = "In Vault blocklist",
+                                            text = "In App Blocker",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = CrimsonAlert
                                         )
@@ -1045,6 +1059,7 @@ private fun AllowedAppPickerDialog(
                         }
                     }
                 }
+                HorizontalDivider(thickness = 1.dp, color = SlateBorder)
             }
         },
         confirmButton = {
