@@ -81,6 +81,17 @@ Then run:
 
 ---
 
+## Fork Notice & Credits
+
+This repository is a fork of [`voidfrz/FocusVault`](https://github.com/voidfrz/FocusVault), originally licensed under the [MIT License](LICENSE). All credit for the original architecture and core implementation goes to the upstream author.
+
+### Planned Fork Features
+- Customizable focus economy & settings
+- Additional blocking safeguards and session ergonomics
+- Automated GitHub Actions CI builds for debug APKs
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).
