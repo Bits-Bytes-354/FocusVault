@@ -52,6 +52,7 @@ private data class FloatingTarget(
  */
 private data class WindowSnapshot(
     val topAppPackage: String?,
+    val topSettingsPackage: String?,
     val blockedFloatingWindows: List<FloatingTarget>,
     val isEmergencyOrLockscreen: Boolean,
     val homePackages: Set<String>,
@@ -134,6 +135,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var shieldWatchdogRunning: Boolean = false
 
     private var autoCloseAttemptedForAppearance: Boolean = false
+    private var autoCloseFailedForAppearance: Boolean = false
+    private var shieldCloseButtonText: String = "Close Window"
     private var tamperTriggerCount: Int = 0
     private var overlayMode: Int = OVERLAY_NONE
     private var shieldPackage: String? = null
@@ -161,6 +164,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                             "emergency=${snapshot.isEmergencyOrLockscreen} screenOff=$screenOff unlocked=$appUnlocked"
                     )
                     autoCloseAttemptedForAppearance = false
+                    autoCloseFailedForAppearance = false
+                    shieldCloseButtonText = "Close Window"
                     dismissOverlay()
                     return
                 }
@@ -286,6 +291,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 val blocked = blockedAppsCache[top]
                 if (blocked == null) {
                     expirationJob?.cancel()
+                    // Cancel any 10s/6s shield suppression early once back on an unlocked app.
+                    shieldSuppressedUntil = 0L
                     MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, top)
                 } else {
                     handleBlockedAppForeground(blocked)
@@ -304,6 +311,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             startShieldWatchdog()
         } else {
             autoCloseAttemptedForAppearance = false
+            autoCloseFailedForAppearance = false
+            shieldCloseButtonText = "Close Window"
             if (overlayMode == OVERLAY_SHIELD && !shieldCloseInProgress) {
                 dismissOverlay()
             }
@@ -326,6 +335,11 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }.keys
 
         var topAppPackage: String? = null
+        var topAppLayer = Int.MIN_VALUE
+        var topAppActive = false
+        var topSettingsPackage: String? = null
+        var topSettingsLayer = Int.MIN_VALUE
+        var topSettingsActive = false
         val floating = mutableListOf<FloatingTarget>()
         try {
             for (window in allWindows) {
@@ -334,8 +348,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     // Explicitly ignore our own TYPE_ACCESSIBILITY_OVERLAY (self-cancellation bug).
                     if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
                     if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
-                    // Only real TYPE_APPLICATION windows count for top app / floating detection.
-                    if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
 
                     val root = try { window.root } catch (_: Throwable) { null } ?: continue
                     val pkg = try {
@@ -350,6 +362,25 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         continue
                     }
 
+                    val layer = try { window.layer } catch (_: Throwable) { Int.MIN_VALUE }
+                    val active = try { window.isActive } catch (_: Throwable) { false }
+
+                    // Track the highest-layer settings/installer window (TYPE_APPLICATION or
+                    // TYPE_SYSTEM) so tamper checks work during dialog/split transitions.
+                    if ((type == AccessibilityWindowInfo.TYPE_APPLICATION ||
+                            type == AccessibilityWindowInfo.TYPE_SYSTEM) &&
+                        pkg in settingsPackages &&
+                        (layer > topSettingsLayer ||
+                            (layer == topSettingsLayer && active && !topSettingsActive))
+                    ) {
+                        topSettingsPackage = pkg
+                        topSettingsLayer = layer
+                        topSettingsActive = active
+                    }
+
+                    // Only real TYPE_APPLICATION windows count for top app / floating detection.
+                    if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+
                     val bounds = Rect()
                     try {
                         @Suppress("DEPRECATION")
@@ -363,8 +394,14 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     val isFullscreen = !isPip &&
                         bounds.width() >= minFullWidth && bounds.height() >= minFullHeight
 
-                    if (isFullscreen) {
+                    // getWindows() is descending-layer (topmost first); never overwrite the
+                    // top app with a lower-layer window. Prefer isActive on layer ties.
+                    if (isFullscreen &&
+                        (layer > topAppLayer || (layer == topAppLayer && active && !topAppActive))
+                    ) {
                         topAppPackage = pkg
+                        topAppLayer = layer
+                        topAppActive = active
                     }
                     if (pkg in lockedPackages &&
                         (isPip || !isFullscreen)
@@ -387,11 +424,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val screenOff = isScreenOff()
         val isEmergency = keyguardLocked || screenOff || topAppPackage in emergencyPackages
         QaDebugLog.log(
-            "snapshot top=$topAppPackage floating=${floating.map { it.packageName }} " +
+            "snapshot top=$topAppPackage topSettings=$topSettingsPackage " +
+                "floating=${floating.map { it.packageName }} " +
                 "emergency=$isEmergency keyguard=$keyguardLocked screenOff=$screenOff"
         )
         return WindowSnapshot(
             topAppPackage = topAppPackage,
+            topSettingsPackage = topSettingsPackage,
             blockedFloatingWindows = floating,
             isEmergencyOrLockscreen = isEmergency,
             homePackages = homePackages,
@@ -577,6 +616,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         if (overlayMode == OVERLAY_SHIELD && shieldPackage == target.packageName &&
             overlayController.isShowing()
         ) {
+            overlayController.updateShieldCloseButton(shieldCloseButtonText)
             return
         }
         dismissOverlay()
@@ -591,25 +631,14 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             blockedPackage = target.packageName,
             appLabel = appLabel,
             ratePerMin = ratePerMin,
+            closeButtonText = shieldCloseButtonText,
             onClose = {
                 QaDebugLog.log("shield Close Window clicked pkg=${target.packageName}")
                 runCloseAttempt(target.packageName, alsoHomeIfStillFloating = true, onFinished = {})
             },
             onUnlock = {
                 QaDebugLog.log("shield Pay to Unlock clicked pkg=${target.packageName}")
-                runCloseAttempt(target.packageName, alsoHomeIfStillFloating = false) { stillOpen ->
-                    if (!stillOpen) {
-                        shieldSuppressedUntil = SystemClock.elapsedRealtime() + 2500L
-                        dismissOverlay()
-                        launchLockScreen(target.packageName)
-                    } else {
-                        Toast.makeText(
-                            this@AppBlockerAccessibilityService,
-                            "Close the floating window first, then tap Pay to Unlock.",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    }
-                }
+                payToUnlockFloating(target.packageName)
             },
             onShown = { attached ->
                 QaDebugLog.log("shield attach=$attached pkg=${target.packageName}")
@@ -620,6 +649,31 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             }
         )
         startShieldWatchdog()
+    }
+
+    /**
+     * Pay to Unlock NEVER deadlocks: best-effort close first, then always suppress the
+     * shield for 10s (canceled early when returning to an unlocked app), dismiss the
+     * shield immediately, and launch LockActivity. MediaStopper keeps blocking audio muted.
+     */
+    private fun payToUnlockFloating(packageName: String) {
+        MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
+        MediaStopper.guardBlockedPackage(this@AppBlockerAccessibilityService, packageName)
+        val snapshot = inspectWindowSnapshot()
+        try {
+            val targets = snapshot.blockedFloatingWindows.filter { it.packageName == packageName }
+            for (target in targets) {
+                attemptCloseFloatingTarget(target, snapshot.allWindows)
+            }
+        } finally {
+            snapshot.release()
+        }
+        performGlobalAction(GLOBAL_ACTION_HOME)
+        shieldCloseInProgress = false
+        shieldSuppressedUntil = SystemClock.elapsedRealtime() + 10_000L
+        dismissOverlay()
+        QaDebugLog.log("shield Pay to Unlock -> LockActivity pkg=$packageName suppress=10s")
+        launchLockScreen(packageName)
     }
 
     private fun startShieldWatchdog() {
@@ -640,13 +694,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         autoCloseAttemptedForAppearance = true
         lastAutoCloseMillis = now
         QaDebugLog.log("shield auto close attempt pkg=${target.packageName}")
-        runCloseAttempt(target.packageName, alsoHomeIfStillFloating = false, onFinished = {})
+        runCloseAttempt(target.packageName, alsoHomeIfStillFloating = true, onFinished = {})
     }
 
     /**
-     * Hides the shield for 120ms, attempts node click or one top-right tap gesture,
-     * optionally presses Home, then re-checks after 250ms and restores the shield
-     * immediately if the blocked floating window is still present.
+     * First attempt: node click -> single top-right tap -> HOME. If the OEM floating window
+     * is still open after 250ms, suppress the shield for 6s (with a Toast and MediaStopper
+     * muting) instead of trapping the user; re-show with "Hide 6s to Tap ×" afterwards.
      */
     private fun runCloseAttempt(
         packageName: String,
@@ -658,36 +712,63 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             overlayController.dismiss()
         }
         shieldSuppressedUntil = SystemClock.elapsedRealtime() + 120L
+        MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
+        MediaStopper.guardBlockedPackage(this@AppBlockerAccessibilityService, packageName)
         shieldHandler.postDelayed({
             val snapshot = inspectWindowSnapshot()
-            val targets = snapshot.blockedFloatingWindows.filter { it.packageName == packageName }
+            val targets: List<FloatingTarget>
+            val immediateStillOpen: Boolean
             var attempted = false
-            for (target in targets) {
-                if (attemptCloseFloatingTarget(target, snapshot.allWindows)) attempted = true
+            try {
+                targets = snapshot.blockedFloatingWindows.filter { it.packageName == packageName }
+                for (target in targets) {
+                    if (attemptCloseFloatingTarget(target, snapshot.allWindows)) attempted = true
+                }
+                immediateStillOpen = snapshot.blockedFloatingWindows.any { it.packageName == packageName }
+            } finally {
+                snapshot.release()
             }
-            val immediateStillOpen = snapshot.blockedFloatingWindows.any { it.packageName == packageName }
-            snapshot.release()
             QaDebugLog.log(
                 "shield close attempt pkg=$packageName targets=${targets.size} " +
                     "attempted=$attempted stillOpen=$immediateStillOpen"
             )
-            if (alsoHomeIfStillFloating && immediateStillOpen) {
+            if ((alsoHomeIfStillFloating || autoCloseAttemptedForAppearance) && immediateStillOpen) {
                 performGlobalAction(GLOBAL_ACTION_HOME)
             }
             shieldHandler.postDelayed({
                 val recheck = inspectWindowSnapshot()
                 val stillOpen = recheck.blockedFloatingWindows.any { it.packageName == packageName }
                 val emergency = recheck.isEmergencyOrLockscreen
-                val restoreTarget = recheck.blockedFloatingWindows.firstOrNull()
                 recheck.release()
                 shieldCloseInProgress = false
-                shieldSuppressedUntil = 0L
                 QaDebugLog.log("shield close recheck pkg=$packageName stillOpen=$stillOpen emergency=$emergency")
-                if (stillOpen && !emergency && restoreTarget != null) {
-                    maybeShowShield(recheck, restoreTarget, SystemClock.elapsedRealtime())
-                    startShieldWatchdog()
-                } else if (overlayMode == OVERLAY_SHIELD) {
+                if (stillOpen && !emergency) {
+                    // Guaranteed non-trapping path: let the user tap × for 6 seconds.
+                    shieldSuppressedUntil = SystemClock.elapsedRealtime() + 6_000L
+                    autoCloseFailedForAppearance = true
+                    shieldCloseButtonText = "Hide 6s to Tap ×"
                     dismissOverlay()
+                    Toast.makeText(
+                        this@AppBlockerAccessibilityService,
+                        "Tap × on the floating window (shield returns in 6s)",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    shieldHandler.postDelayed({
+                        val after = inspectWindowSnapshot()
+                        val restoreTarget = after.blockedFloatingWindows.firstOrNull()
+                        val afterEmergency = after.isEmergencyOrLockscreen
+                        after.release()
+                        if (restoreTarget != null && !afterEmergency &&
+                            overlayMode == OVERLAY_NONE &&
+                            SystemClock.elapsedRealtime() >= shieldSuppressedUntil
+                        ) {
+                            maybeShowShield(after, restoreTarget, SystemClock.elapsedRealtime())
+                            startShieldWatchdog()
+                        }
+                    }, 6_000L)
+                } else {
+                    shieldSuppressedUntil = 0L
+                    if (overlayMode == OVERLAY_SHIELD) dismissOverlay()
                 }
                 onFinished(stillOpen && !emergency)
             }, 250L)
@@ -1001,10 +1082,22 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         now: Long
     ) {
         val top = snapshot.topAppPackage ?: return
-        if (top !in snapshot.settingsPackages) return
-        if (snapshot.isEmergencyOrLockscreen) return
-        if (!TamperProtection.isEnabled(this@AppBlockerAccessibilityService)) return
-        if (now - lastTamperBackMillis < 1000L) return
+        if (top !in snapshot.settingsPackages && snapshot.topSettingsPackage == null) {
+            QaDebugLog.log("tamper skip non-settings top=$top settings=${snapshot.topSettingsPackage}")
+            return
+        }
+        if (snapshot.isEmergencyOrLockscreen) {
+            QaDebugLog.log("tamper skip emergency top=$top")
+            return
+        }
+        if (!TamperProtection.isEnabled(this@AppBlockerAccessibilityService)) {
+            QaDebugLog.log("tamper skip disabled")
+            return
+        }
+        if (now - lastTamperBackMillis < 1000L) {
+            QaDebugLog.log("tamper skip 1s throttle")
+            return
+        }
 
         val trigger = findTamperTrigger(snapshot.allWindows, event) ?: return
         lastTamperBackMillis = now
@@ -1068,36 +1161,46 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
         val visibleText = (texts + eventClass).joinToString(" ").lowercase()
         if (!visibleText.contains("focusvault") && !visibleText.contains(packageName.lowercase())) {
+            QaDebugLog.log("tamper skip no focusvault text")
             return null
         }
         // Never block the first-time "Activate" Device Admin confirmation.
-        if ("activate" in visibleText && "deactivate" !in visibleText) return null
+        // Word boundary prevents "activated" / "deactivate" from tripping this bypass.
+        if (ACTIVATE_WORD.containsMatchIn(visibleText) && "deactivate" !in visibleText) {
+            QaDebugLog.log("tamper skip first-time Activate")
+            return null
+        }
 
-        // Never block shared multi-app lists without a destructive FocusVault dialog.
+        // Shared multi-app list only when a list header matches AND multiple unrelated apps
+        // are present AND no FocusVault destructive dialog is open.
         val mentionsSharedList = listOf(
             "downloaded apps", "device admin apps", "all apps", "select an app",
             "choose an app", "app list", "installed apps"
         ).any { visibleText.contains(it) }
-        if (mentionsSharedList) {
-            val unrelatedPackages = PACKAGE_TOKEN_REGEX.findAll(visibleText)
-                .map { it.value }
-                .filter {
-                    !it.contains("focusvault") &&
-                        !it.startsWith("com.android.") &&
-                        !it.startsWith("com.google.android.")
-                }
-                .toSet()
-            val hasDestructiveDialog = eventClass.contains("DeviceAdminAdd", ignoreCase = true) ||
-                "force stop" in visibleText || "uninstall" in visibleText ||
-                "clear data" in visibleText || "clear storage" in visibleText ||
-                "deactivate" in visibleText || "is active" in visibleText ||
-                "this admin app" in visibleText
-            if (unrelatedPackages.size >= 2 || !hasDestructiveDialog) return null
+        val unrelatedPackages = PACKAGE_TOKEN_REGEX.findAll(visibleText)
+            .map { it.value }
+            .filter {
+                !it.contains("focusvault") &&
+                    !it.startsWith("com.android.") &&
+                    !it.startsWith("com.google.android.")
+            }
+            .toSet()
+        val hasDestructiveDialog = eventClass.contains("DeviceAdminAdd", ignoreCase = true) ||
+            "force stop" in visibleText || "uninstall" in visibleText ||
+            "clear data" in visibleText || "clear storage" in visibleText ||
+            "deactivate" in visibleText || "is active" in visibleText ||
+            "this admin app" in visibleText
+        if (mentionsSharedList && unrelatedPackages.size >= 2 && !hasDestructiveDialog) {
+            QaDebugLog.log("tamper skip shared app list")
+            return null
         }
 
         val deviceAdminDeactivate = eventClass.contains("DeviceAdminAdd", ignoreCase = true) &&
             listOf("deactivate", "is active", "this admin app").any { visibleText.contains(it) }
         val destructiveToken = TAMPER_STOP_TOKENS.firstOrNull { visibleText.contains(it) }
+        if (!deviceAdminDeactivate && destructiveToken == null) {
+            QaDebugLog.log("tamper skip no destructive tokens")
+        }
         return when {
             deviceAdminDeactivate -> TamperTrigger("device_admin_deactivate")
             destructiveToken != null -> TamperTrigger(destructiveToken)
@@ -1192,6 +1295,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         const val GRACE_FORFEIT_REASON =
             "Strict App Lock triggered: stayed on a non-allowed app during Deep Focus."
 
+        val ACTIVATE_WORD = Regex("\\bactivate\\b")
         val PACKAGE_TOKEN_REGEX = Regex("[a-z0-9_]+(?:\\.[a-z0-9_]+){1,}")
 
         val TAMPER_STOP_TOKENS = listOf(

@@ -52,6 +52,18 @@ class BlockerOverlayController(
     @Volatile
     private var graceBodyView: TextView? = null
 
+    @Volatile
+    private var shieldPackage: String? = null
+
+    @Volatile
+    private var shieldTitleView: TextView? = null
+
+    @Volatile
+    private var shieldRateView: TextView? = null
+
+    @Volatile
+    private var shieldCloseButton: Button? = null
+
     private val context: Context?
         get() = accessibilityService ?: fallbackContext
 
@@ -61,9 +73,20 @@ class BlockerOverlayController(
         ratePerMin: Double,
         onClose: () -> Unit,
         onUnlock: () -> Unit,
+        closeButtonText: String = "Close Window",
         onShown: (Boolean) -> Unit = {}
     ) {
         handler.post {
+            // Update text in place when already showing for this package; never remove/re-add
+            // the view mid-click (which would swallow button taps or cause layout flicker).
+            if (overlayView != null && shieldPackage == blockedPackage) {
+                shieldTitleView?.text = "$appLabel is blocked"
+                shieldRateView?.text =
+                    "Access rate: ${String.format(Locale.US, "%.2f", ratePerMin)} CR / min"
+                shieldCloseButton?.text = closeButtonText
+                onShown(true)
+                return@post
+            }
             dismissInternal()
             val ctx = context
             if (ctx == null) {
@@ -111,26 +134,27 @@ class BlockerOverlayController(
                     gravity = Gravity.CENTER_HORIZONTAL
                 }
             )
-            card.addView(
-                subtitleView(ctx, "$appLabel is blocked", Color.parseColor("#8B95A9")).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                }
-            )
-            card.addView(
-                subtitleView(
-                    ctx,
-                    "Access rate: ${String.format(Locale.US, "%.2f", ratePerMin)} CR / min",
-                    Color.parseColor("#10B981")
-                ).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                }
-            )
+            val title = subtitleView(ctx, "$appLabel is blocked", Color.parseColor("#8B95A9")).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            shieldTitleView = title
+            card.addView(title)
+            val rate = subtitleView(
+                ctx,
+                "Access rate: ${String.format(Locale.US, "%.2f", ratePerMin)} CR / min",
+                Color.parseColor("#10B981")
+            ).apply {
+                gravity = Gravity.CENTER_HORIZONTAL
+            }
+            shieldRateView = rate
+            card.addView(rate)
 
             val actions = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(ctx, 16), 0, 0)
             }
-            val closeButton = actionButton(ctx, "Close Window", primary = true)
+            val closeButton = actionButton(ctx, closeButtonText, primary = true)
+            shieldCloseButton = closeButton
             closeButton.setOnClickListener { onClose() }
             val unlockButton = actionButton(ctx, "Pay to Unlock", primary = false)
             unlockButton.setOnClickListener { onUnlock() }
@@ -171,7 +195,14 @@ class BlockerOverlayController(
                 }
             )
 
+            shieldPackage = blockedPackage
             onShown(attach(root, fullscreen = true))
+        }
+    }
+
+    fun updateShieldCloseButton(text: String) {
+        handler.post {
+            if (overlayView != null) shieldCloseButton?.text = text
         }
     }
 
@@ -317,8 +348,7 @@ class BlockerOverlayController(
             height,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -338,6 +368,10 @@ class BlockerOverlayController(
         attachedWindowManager = null
         graceTitleView = null
         graceBodyView = null
+        shieldPackage = null
+        shieldTitleView = null
+        shieldRateView = null
+        shieldCloseButton = null
         if (view == null || wm == null) return
         if (view.isAttachedToWindow) {
             try {
