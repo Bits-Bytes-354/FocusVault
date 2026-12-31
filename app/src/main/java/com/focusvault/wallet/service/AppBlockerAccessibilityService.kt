@@ -52,7 +52,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 val stalePackages = blockedAppsCache.keys.filter { it !in list.map { app -> app.packageName }.toSet() }
                 blockedAppsCache.clear()
                 list.forEach { blockedAppsCache[it.packageName] = it }
-                stalePackages.forEach { MediaStopper.releaseBlockedPackage(this, it) }
+                stalePackages.forEach { MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, it) }
 
                 val activePkg = currentForegroundPackage
                 if (activePkg != null) {
