@@ -28,11 +28,12 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
 
-      - name: Run unit tests and assemble debug + QA APKs
+      - name: Run unit tests and assemble debug, QA, and release APKs
         run: |
           chmod +x ./gradlew
           ./gradlew testDebugUnitTest assembleDebug --no-daemon
           ./gradlew assembleQa --no-daemon
+          ./gradlew assembleRelease --no-daemon
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
@@ -49,3 +50,11 @@ jobs:
           path: app/build/outputs/apk/qa/*.apk
           archive: false
           if-no-files-found: error
+
+      - name: Upload Room v2 schema
+        uses: actions/upload-artifact@v7
+        with:
+          name: focusvault-room-schema-v2
+          path: app/schemas/**/2.json
+          archive: false
+          if-no-files-found: warn
