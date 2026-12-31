@@ -86,7 +86,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         homePackages = app.installedAppsRepository.getHomeLauncherPackages()
         imePackages = loadImePackages()
         FocusSessionCoordinator.accessibilityMonitoring = true
-        latestSettingsLockState = app.walletRepository.settingsLockFlow.value
 
         serviceScope.launch {
             app.walletRepository.blockedAppsFlow.collect { list ->
@@ -108,6 +107,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
 
         serviceScope.launch {
+            latestSettingsLockState = app.walletRepository.getSettingsLockState()
             app.walletRepository.settingsLockFlow.collect { state ->
                 latestSettingsLockState = state
             }
@@ -294,7 +294,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         root.packageName?.toString()
                     } finally {
                         root.recycleSafely()
-                    }
+                    } ?: continue
                     if (pkg !in blockedPackages) continue
                     val bounds = Rect()
                     @Suppress("DEPRECATION")
