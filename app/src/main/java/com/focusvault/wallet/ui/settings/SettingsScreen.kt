@@ -1,9 +1,13 @@
 package com.focusvault.wallet.ui.settings
 
 import android.Manifest
+import android.content.Context
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -29,11 +33,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Build
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PauseCircle
@@ -75,7 +81,10 @@ import com.focusvault.wallet.domain.PermissionChecker
 import com.focusvault.wallet.domain.SettingsLockPolicy
 import com.focusvault.wallet.domain.SettingsLockState
 import com.focusvault.wallet.domain.TamperProtection
+import com.focusvault.wallet.service.FocusSessionCoordinator
+import com.focusvault.wallet.service.FocusSessionState
 import com.focusvault.wallet.service.MediaStopper
+import com.focusvault.wallet.service.QaDebugLog
 import com.focusvault.wallet.ui.theme.AmberGold
 import com.focusvault.wallet.ui.theme.CharcoalSurface
 import com.focusvault.wallet.ui.theme.CrispWhite
@@ -104,12 +113,15 @@ fun SettingsScreen() {
     var showTroubleshooting by remember { mutableStateOf(false) }
     var tamperProtection by remember { mutableStateOf(TamperProtection.isEnabled(context)) }
     var showTamperConfirmation by remember { mutableStateOf(false) }
-    var showTamperBlockedMessage by remember { mutableStateOf(false) }
+    var showQaDiagnostics by remember { mutableStateOf(false) }
+    var qaLogText by remember { mutableStateOf("") }
     var refreshTick by remember { mutableStateOf(0) }
 
     val app = context.applicationContext as FocusVaultApp
     val settingsLockState by app.walletRepository.settingsLockFlow
         .collectAsStateWithLifecycle(initialValue = SettingsLockState())
+    val focusSessionState by FocusSessionCoordinator.state.collectAsStateWithLifecycle()
+    val isFocusSessionActive = focusSessionState is FocusSessionState.Running
     val bootCount = remember {
         try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
@@ -125,6 +137,7 @@ fun SettingsScreen() {
         SystemClock.elapsedRealtime(),
         bootCount
     )
+    val tamperLocked = tamperProtection && (blockLockActive || isFocusSessionActive)
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -256,38 +269,42 @@ fun SettingsScreen() {
                     SettingsRow(
                         icon = Icons.Rounded.Shield,
                         title = "Tamper Protection",
-                        subtitle = "Blocks FocusVault's own Android Settings & Admin pages while Block Lock is active.",
-                        trailing = {
-                            Switch(
-                                checked = tamperProtection,
-                                onCheckedChange = { desired ->
-                                    if (desired) {
-                                        showTamperBlockedMessage = false
-                                        showTamperConfirmation = true
-                                    } else if (blockLockActive) {
-                                        showTamperBlockedMessage = true
-                                    } else {
-                                        TamperProtection.setEnabled(context, false)
-                                        tamperProtection = false
-                                        showTamperBlockedMessage = false
-                                    }
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = ObsidianBg,
-                                    checkedTrackColor = EmeraldAccent
-                                )
-                            )
+                        dimmed = tamperLocked,
+                        subtitle = if (tamperLocked) {
+                            "Locked while Block Lock or Deep Focus is active."
+                        } else {
+                            "Protects FocusVault's Settings & Admin pages. Turn off here to make changes."
                         },
-                        expandedContent = if (showTamperBlockedMessage) {
-                            {
-                                Text(
-                                    text = "Block Lock is active — Tamper Protection can only be turned ON, not OFF.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = AmberGold
+                        trailing = {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                if (tamperLocked) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "Tamper Protection locked",
+                                        tint = AmberGold,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                                Switch(
+                                    checked = tamperProtection,
+                                    enabled = !tamperLocked,
+                                    onCheckedChange = { desired ->
+                                        if (desired) {
+                                            showTamperConfirmation = true
+                                        } else {
+                                            TamperProtection.setEnabled(context, false)
+                                            tamperProtection = false
+                                        }
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = ObsidianBg,
+                                        checkedTrackColor = EmeraldAccent
+                                    )
                                 )
                             }
-                        } else {
-                            null
                         }
                     )
                 }
@@ -366,6 +383,21 @@ fun SettingsScreen() {
                             null
                         }
                     )
+                    if (BuildConfig.QA_MODE) {
+                        HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
+                        SettingsRow(
+                            icon = Icons.Rounded.BugReport,
+                            title = "QA Diagnostics",
+                            subtitle = "Last 60 Accessibility Service log lines",
+                            trailing = {
+                                StatusPill(text = "QA", tone = PillTone.ACTION)
+                            },
+                            onClick = {
+                                qaLogText = QaDebugLog.dump().ifBlank { "No QA diagnostics recorded yet." }
+                                showQaDiagnostics = true
+                            }
+                        )
+                    }
                     HorizontalDivider(thickness = 1.dp, color = SlateBorder.copy(alpha = 0.6f))
                     SettingsRow(
                         icon = Icons.Rounded.Info,
@@ -386,7 +418,7 @@ fun SettingsScreen() {
             title = { Text("Enable Tamper Protection?") },
             text = {
                 Text(
-                    text = "Normal Android settings (Wi-Fi, Bluetooth, other apps) stay accessible. Only pages managing FocusVault permissions, Device Admin, Force Stop, Clear Data, or Uninstall are blocked while Block Lock or Deep Focus is active. (Safe Mode / ADB can still bypass on non-root phones.)",
+                    text = "Normal Android settings (Wi-Fi, Bluetooth, other apps, and first-time permission activation) stay accessible. To disable or uninstall FocusVault later, turn Tamper Protection off here (unavailable during Block Lock or Deep Focus). Safe Mode / ADB can still bypass on non-root phones.",
                     color = SlateMuted
                 )
             },
@@ -443,6 +475,75 @@ fun SettingsScreen() {
             dismissButton = {
                 TextButton(onClick = { showNotificationDisclosure = false }) {
                     Text("Keep Fallback", color = CrispWhite)
+                }
+            }
+        )
+    }
+
+    if (showQaDiagnostics) {
+        AlertDialog(
+            onDismissRequest = { showQaDiagnostics = false },
+            containerColor = CharcoalSurface,
+            titleContentColor = CrispWhite,
+            textContentColor = CrispWhite,
+            title = { Text("QA Diagnostics") },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = "Last 60 Accessibility Service events (QA builds only)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SlateMuted
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(ObsidianBg, RoundedCornerShape(10.dp))
+                            .padding(10.dp)
+                    ) {
+                        Text(
+                            text = qaLogText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = CrispWhite
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as? ClipboardManager
+                        if (clipboard != null) {
+                            clipboard.setPrimaryClip(
+                                ClipData.newPlainText("FocusVault QA Diagnostics", qaLogText)
+                            )
+                            Toast.makeText(context, "QA log copied", Toast.LENGTH_SHORT).show()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = ObsidianBg
+                    )
+                ) {
+                    Text("Copy")
+                }
+            },
+            dismissButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            QaDebugLog.clear()
+                            qaLogText = "No QA diagnostics recorded yet."
+                        }
+                    ) {
+                        Text("Clear", color = AmberGold)
+                    }
+                    TextButton(onClick = { showQaDiagnostics = false }) {
+                        Text("Close", color = SlateMuted)
+                    }
                 }
             }
         )

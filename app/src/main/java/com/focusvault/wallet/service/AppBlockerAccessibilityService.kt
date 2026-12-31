@@ -2,15 +2,19 @@ package com.focusvault.wallet.service
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.telecom.TelecomManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
@@ -32,12 +36,36 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.ConcurrentHashMap
+import kotlin.math.ceil
 
-private data class FloatingWindowInfo(
+private data class FloatingTarget(
     val window: AccessibilityWindowInfo,
     val packageName: String,
     val bounds: Rect
 )
+
+/**
+ * Single ground-truth window view for blocker, grace warning, and tamper checks.
+ * [allWindows] owns every AccessibilityWindowInfo obtained during inspection;
+ * callers MUST call [release] in a finally block (recycles each window once).
+ */
+private data class WindowSnapshot(
+    val topAppPackage: String?,
+    val blockedFloatingWindows: List<FloatingTarget>,
+    val isEmergencyOrLockscreen: Boolean,
+    val homePackages: Set<String>,
+    val settingsPackages: Set<String>,
+    val allWindows: List<AccessibilityWindowInfo>
+) {
+    fun release() {
+        val seen = HashSet<Int>()
+        for (window in allWindows) {
+            if (seen.add(System.identityHashCode(window))) window.recycleSafely()
+        }
+    }
+}
+
+private data class TamperTrigger(val reason: String)
 
 class AppBlockerAccessibilityService : AccessibilityService() {
 
@@ -45,11 +73,20 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private val blockedAppsCache = ConcurrentHashMap<String, BlockedAppEntity>()
     private val overlayController = BlockerOverlayController(this)
 
+    private val shieldHandler = Handler(Looper.getMainLooper())
+    private val graceHandler = Handler(Looper.getMainLooper())
+
     @Volatile
     private var currentForegroundPackage: String? = null
 
     @Volatile
     private var homePackages: Set<String> = emptySet()
+
+    @Volatile
+    private var settingsPackages: Set<String> = emptySet()
+
+    @Volatile
+    private var emergencyPackages: Set<String> = emptySet()
 
     @Volatile
     private var imePackages: Set<String> = emptySet()
@@ -61,38 +98,120 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var graceActive: Boolean = false
 
     @Volatile
+    private var graceDeadlineElapsedMs: Long = 0L
+
+    @Volatile
     private var graceOffendingPackage: String? = null
+
+    @Volatile
+    private var graceLastShownSeconds: Int = -1
 
     @Volatile
     private var shieldSuppressedUntil: Long = 0L
 
     @Volatile
-    private var lastFloatingDismissMillis: Long = 0L
+    private var shieldCloseInProgress: Boolean = false
 
     @Volatile
-    private var lastFloatingScanMillis: Long = 0L
+    private var lastWindowScanMillis: Long = 0L
 
     @Volatile
     private var lastTamperBackMillis: Long = 0L
 
+    @Volatile
+    private var lastTamperTriggerMillis: Long = 0L
+
+    @Volatile
+    private var lastAutoCloseMillis: Long = 0L
+
+    @Volatile
+    private var graceWatchdogRunning: Boolean = false
+
+    @Volatile
+    private var shieldWatchdogRunning: Boolean = false
+
+    private var autoCloseAttemptedForAppearance: Boolean = false
     private var tamperTriggerCount: Int = 0
     private var overlayMode: Int = OVERLAY_NONE
     private var shieldPackage: String? = null
     private var expirationJob: Job? = null
 
+    private val shieldWatchdogTick = object : Runnable {
+        override fun run() {
+            if (!shieldWatchdogRunning || overlayMode != OVERLAY_SHIELD) {
+                shieldWatchdogRunning = false
+                return
+            }
+            val snapshot = inspectWindowSnapshot()
+            try {
+                val pkg = shieldPackage
+                val floating = snapshot.blockedFloatingWindows
+                val target = floating.firstOrNull()
+                val screenOff = isScreenOff()
+                val appUnlocked = pkg != null &&
+                    (blockedAppsCache[pkg]?.let { SystemClock.elapsedRealtime() < it.unlockedUntilElapsedRealtime } == true)
+                if (floating.isEmpty() || snapshot.isEmergencyOrLockscreen || screenOff ||
+                    appUnlocked || (pkg != null && pkg !in blockedAppsCache)
+                ) {
+                    QaDebugLog.log(
+                        "shield watchdog dismiss empty=${floating.isEmpty()} " +
+                            "emergency=${snapshot.isEmergencyOrLockscreen} screenOff=$screenOff unlocked=$appUnlocked"
+                    )
+                    autoCloseAttemptedForAppearance = false
+                    dismissOverlay()
+                    return
+                }
+                if (target != null) {
+                    MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, target.packageName)
+                    maybeAutoCloseFloating(target, SystemClock.elapsedRealtime())
+                    if (!overlayController.isShowing() &&
+                        SystemClock.elapsedRealtime() >= shieldSuppressedUntil
+                    ) {
+                        maybeShowShield(snapshot, target, SystemClock.elapsedRealtime())
+                    }
+                }
+            } finally {
+                snapshot.release()
+            }
+            if (shieldWatchdogRunning) shieldHandler.postDelayed(this, 750L)
+        }
+    }
+
+    private val graceWatchdogTick = object : Runnable {
+        override fun run() {
+            if (!isGraceWatchdogNeeded()) {
+                stopGraceWatchdog()
+                cancelGraceWarning()
+                return
+            }
+            val snapshot = inspectWindowSnapshot()
+            try {
+                evaluateDeepFocusSnapshot(snapshot, SystemClock.elapsedRealtime())
+            } finally {
+                snapshot.release()
+            }
+            if (graceWatchdogRunning) graceHandler.postDelayed(this, 500L)
+        }
+    }
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         val app = application as FocusVaultApp
-        homePackages = app.installedAppsRepository.getHomeLauncherPackages()
+        homePackages = resolveHomePackages()
+        settingsPackages = resolveSettingsPackages()
+        emergencyPackages = resolveEmergencyPackages()
         imePackages = loadImePackages()
         FocusSessionCoordinator.accessibilityMonitoring = true
+        QaDebugLog.log("service connected home=${homePackages.size} settings=${settingsPackages.size}")
 
         serviceScope.launch {
             app.walletRepository.blockedAppsFlow.collect { list ->
-                val stalePackages = blockedAppsCache.keys.filter { it !in list.map { app -> app.packageName }.toSet() }
+                val packageNames = list.map { it.packageName }.toSet()
+                val stalePackages = blockedAppsCache.keys.filter { it !in packageNames }
                 blockedAppsCache.clear()
                 list.forEach { blockedAppsCache[it.packageName] = it }
                 stalePackages.forEach { MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, it) }
+                if (packageNames.isEmpty()) autoCloseAttemptedForAppearance = false
 
                 val activePkg = currentForegroundPackage
                 if (activePkg != null) {
@@ -118,44 +237,268 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 if (state !is FocusSessionState.Running) {
                     cancelGraceWarning()
                 }
+                syncGraceWatchdog()
             }
         }
+        syncGraceWatchdog()
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
-        val pkg = event.packageName?.toString() ?: return
+        val type = event.eventType
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
+            type != AccessibilityEvent.TYPE_WINDOWS_CHANGED
+        ) {
+            return
+        }
         val now = SystemClock.elapsedRealtime()
+        if (type != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED && now - lastWindowScanMillis < 150L) {
+            return
+        }
+        lastWindowScanMillis = now
 
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            FocusSessionCoordinator.lastForegroundPackage = pkg
-            enforceDeepFocusOnForeground(pkg)
+        val snapshot = inspectWindowSnapshot()
+        try {
+            handleSnapshot(snapshot, event, type, now)
+        } finally {
+            snapshot.release()
+        }
+    }
 
-            if (shouldIgnorePackage(pkg)) {
-                if (pkg in homePackages) {
-                    currentForegroundPackage = pkg
-                    expirationJob?.cancel()
-                    shieldSuppressedUntil = 0L
-                }
-            } else {
-                currentForegroundPackage = pkg
-                val blocked = blockedAppsCache[pkg]
+    private fun handleSnapshot(
+        snapshot: WindowSnapshot,
+        event: AccessibilityEvent,
+        eventType: Int,
+        now: Long
+    ) {
+        val top = snapshot.topAppPackage
+        if (eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+            FocusSessionCoordinator.lastForegroundPackage = top
+            currentForegroundPackage = top
+            if (top == packageName) {
+                expirationJob?.cancel()
+                shieldSuppressedUntil = 0L
+            } else if (top != null) {
+                val blocked = blockedAppsCache[top]
                 if (blocked == null) {
                     expirationJob?.cancel()
-                    MediaStopper.releaseBlockedPackage(this, pkg)
+                    MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, top)
                 } else {
                     handleBlockedAppForeground(blocked)
                 }
             }
         }
 
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED ||
-            (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED &&
-                now - lastFloatingScanMillis >= 300L)
-        ) {
-            lastFloatingScanMillis = now
-            handleWindowScan()
+        val floating = snapshot.blockedFloatingWindows
+        if (floating.isNotEmpty() && !snapshot.isEmergencyOrLockscreen) {
+            floating.forEach { target ->
+                MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, target.packageName)
+            }
+            val target = floating.first()
+            maybeShowShield(snapshot, target, now)
+            maybeAutoCloseFloating(target, now)
+            startShieldWatchdog()
+        } else {
+            autoCloseAttemptedForAppearance = false
+            if (overlayMode == OVERLAY_SHIELD && !shieldCloseInProgress) {
+                dismissOverlay()
+            }
         }
+
+        evaluateDeepFocusSnapshot(snapshot, now)
+        checkTamperProtection(snapshot, event, now)
+    }
+
+    /** ONE shared ground-truth window analyzer for every enforcement path. */
+    private fun inspectWindowSnapshot(): WindowSnapshot {
+        val allWindows = obtainAllWindows()
+        val metrics = resources.displayMetrics
+        val screenWidth = metrics.widthPixels.toFloat()
+        val screenHeight = metrics.heightPixels.toFloat()
+        val minFullWidth = screenWidth * 0.92f
+        val minFullHeight = screenHeight * 0.88f
+        val lockedPackages = blockedAppsCache.filterValues {
+            SystemClock.elapsedRealtime() >= it.unlockedUntilElapsedRealtime
+        }.keys
+
+        var topAppPackage: String? = null
+        val floating = mutableListOf<FloatingTarget>()
+        try {
+            for (window in allWindows) {
+                try {
+                    val type = try { window.type } catch (_: Throwable) { -1 }
+                    // Explicitly ignore our own TYPE_ACCESSIBILITY_OVERLAY (self-cancellation bug).
+                    if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY) continue
+                    if (type == AccessibilityWindowInfo.TYPE_INPUT_METHOD) continue
+                    // Only real TYPE_APPLICATION windows count for top app / floating detection.
+                    if (type != AccessibilityWindowInfo.TYPE_APPLICATION) continue
+
+                    val root = try { window.root } catch (_: Throwable) { null } ?: continue
+                    val pkg = try {
+                        root.packageName?.toString()
+                    } finally {
+                        root.recycleSafely()
+                    } ?: continue
+                    if (pkg == "com.android.systemui" || pkg in imePackages) continue
+                    if (pkg.contains("notification", ignoreCase = true) ||
+                        pkg.contains("volume", ignoreCase = true)
+                    ) {
+                        continue
+                    }
+
+                    val bounds = Rect()
+                    try {
+                        @Suppress("DEPRECATION")
+                        window.getBoundsInScreen(bounds)
+                    } catch (_: Throwable) {
+                        continue
+                    }
+                    if (bounds.isEmpty || bounds.width() < 120 || bounds.height() < 120) continue
+
+                    val isPip = try { window.isInPictureInPictureMode } catch (_: Throwable) { false }
+                    val isFullscreen = !isPip &&
+                        bounds.width() >= minFullWidth && bounds.height() >= minFullHeight
+
+                    if (isFullscreen) {
+                        topAppPackage = pkg
+                    }
+                    if (pkg in lockedPackages &&
+                        (isPip || !isFullscreen)
+                    ) {
+                        floating.add(FloatingTarget(window, pkg, bounds))
+                    }
+                } catch (_: Throwable) {
+                    // Ignore individual window read failures.
+                }
+            }
+        } catch (_: Throwable) {
+            // Never crash the accessibility service on a broken window list.
+        }
+
+        val keyguardLocked = try {
+            (getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager)?.isKeyguardLocked == true
+        } catch (_: Throwable) {
+            false
+        }
+        val screenOff = isScreenOff()
+        val isEmergency = keyguardLocked || screenOff || topAppPackage in emergencyPackages
+        QaDebugLog.log(
+            "snapshot top=$topAppPackage floating=${floating.map { it.packageName }} " +
+                "emergency=$isEmergency keyguard=$keyguardLocked screenOff=$screenOff"
+        )
+        return WindowSnapshot(
+            topAppPackage = topAppPackage,
+            blockedFloatingWindows = floating,
+            isEmergencyOrLockscreen = isEmergency,
+            homePackages = homePackages,
+            settingsPackages = settingsPackages,
+            allWindows = allWindows
+        )
+    }
+
+    private fun obtainAllWindows(): List<AccessibilityWindowInfo> {
+        return try {
+            val currentWindows = windows
+            if (!currentWindows.isNullOrEmpty()) {
+                currentWindows
+            } else {
+                val root = rootInActiveWindow
+                val fallbackWindow = try { root?.window } finally { root.recycleSafely() }
+                if (fallbackWindow != null) listOf(fallbackWindow) else emptyList()
+            }
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun isScreenOff(): Boolean {
+        return try {
+            (getSystemService(Context.POWER_SERVICE) as? PowerManager)?.isInteractive == false
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
+    private fun resolveHomePackages(): Set<String> {
+        val resolved = try {
+            val homeIntent = Intent(Intent.ACTION_MAIN).apply { addCategory(Intent.CATEGORY_HOME) }
+            packageManager.queryIntentActivities(homeIntent, 0)
+                .mapNotNull { it.activityInfo?.packageName }
+                .toSet()
+        } catch (_: Throwable) {
+            emptySet()
+        }
+        return resolved.ifEmpty {
+            try {
+                (application as FocusVaultApp).installedAppsRepository.getHomeLauncherPackages()
+            } catch (_: Throwable) {
+                emptySet()
+            }
+        }
+    }
+
+    private fun resolveSettingsPackages(): Set<String> {
+        val resolved = mutableSetOf<String>()
+        val intents = listOf(
+            Intent(Settings.ACTION_SETTINGS),
+            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
+            Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
+            Intent(Settings.ACTION_SECURITY_SETTINGS),
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_APP_PERMISSIONS, Uri.parse("package:$packageName")),
+            Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
+            Intent(Intent.ACTION_UNINSTALL_PACKAGE, Uri.parse("package:$packageName"))
+        )
+        for (intent in intents) {
+            try {
+                packageManager.resolveActivity(intent, 0)?.activityInfo?.packageName
+                    ?.let { resolved.add(it) }
+            } catch (_: Throwable) {
+                // Ignore unresolvable settings actions on OEM ROMs.
+            }
+        }
+        resolved.addAll(
+            setOf(
+                "com.android.settings",
+                "com.oplus.securitypermission",
+                "com.coloros.safecenter",
+                "com.oplus.safecenter",
+                "com.oplus.wirelesssettings",
+                "com.google.android.packageinstaller",
+                "com.android.packageinstaller",
+                "com.google.android.permissioncontroller",
+                "com.android.permissioncontroller",
+                "com.miui.securitycenter",
+                "com.samsung.android.lool"
+            )
+        )
+        return resolved
+    }
+
+    private fun resolveEmergencyPackages(): Set<String> {
+        val resolved = mutableSetOf(
+            "com.android.incallui",
+            "com.google.android.dialer",
+            "com.android.server.telecom",
+            "com.oplus.dialer",
+            "com.coloros.dialer",
+            "com.samsung.android.incallui"
+        )
+        try {
+            (getSystemService(Context.TELECOM_SERVICE) as? TelecomManager)?.defaultDialerPackage
+                ?.let { resolved.add(it) }
+        } catch (_: Throwable) {
+            // Some OEMs restrict defaultDialerPackage.
+        }
+        try {
+            packageManager.resolveActivity(Intent(Intent.ACTION_DIAL), 0)
+                ?.activityInfo?.packageName?.let { resolved.add(it) }
+        } catch (_: Throwable) {
+            // Ignore.
+        }
+        return resolved
     }
 
     private fun isBlockLockActive(): Boolean {
@@ -178,11 +521,11 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private fun handleBlockedAppForeground(blocked: BlockedAppEntity) {
         val now = SystemClock.elapsedRealtime()
         if (now < blocked.unlockedUntilElapsedRealtime) {
-            MediaStopper.releaseBlockedPackage(this, blocked.packageName)
+            MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, blocked.packageName)
             scheduleExpirationLock(blocked.packageName, blocked.unlockedUntilElapsedRealtime)
         } else {
             expirationJob?.cancel()
-            MediaStopper.guardBlockedPackage(this, blocked.packageName)
+            MediaStopper.guardBlockedPackage(this@AppBlockerAccessibilityService, blocked.packageName)
             if (blocked.unlockedUntilElapsedRealtime > 0L) {
                 serviceScope.launch {
                     (application as FocusVaultApp).walletRepository
@@ -212,9 +555,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     }
 
     private fun launchLockScreen(packageName: String) {
-        val targetedHandled = MediaStopper.stopTargetedMedia(this, packageName)
-        dismissFloatingWindowIfNeeded(packageName)
-        val intent = Intent(this, LockActivity::class.java).apply {
+        val targetedHandled = MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
+        val intent = Intent(this@AppBlockerAccessibilityService, LockActivity::class.java).apply {
             putExtra(LockActivity.EXTRA_PACKAGE_NAME, packageName)
             putExtra(LockActivity.EXTRA_TARGETED_MEDIA_HANDLED, targetedHandled)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -222,200 +564,239 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         startActivity(intent)
     }
 
-    private fun handleWindowScan() {
-        val blockedPackages = blockedAppsCache.keys.toSet()
-        val floating = if (blockedPackages.isEmpty()) {
-            null
-        } else {
-            findBlockedFloatingWindow(blockedPackages)
-        }
+    // ------------------------------------------------------------------
+    // Floating-window shield (OnePlus Flexible Window / Samsung Pop-up / PiP)
+    // ------------------------------------------------------------------
 
-        var floatingStillVisible = false
-        var floatingPkg: String? = null
-        if (floating != null) {
-            try {
-                floatingPkg = floating.packageName
-                MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, floating.packageName)
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastFloatingDismissMillis >= 600L) {
-                    lastFloatingDismissMillis = now
-                    attemptDismissFloatingWindow(floating)
+    private fun maybeShowShield(snapshot: WindowSnapshot, target: FloatingTarget, now: Long) {
+        if (overlayMode == OVERLAY_GRACE) return
+        if (now < shieldSuppressedUntil) return
+        if (overlayMode == OVERLAY_SHIELD && shieldPackage == target.packageName &&
+            overlayController.isShowing()
+        ) {
+            return
+        }
+        dismissOverlay()
+
+        val entity = blockedAppsCache[target.packageName]
+        val appLabel = appLabelFor(target.packageName, entity?.appName)
+        val ratePerMin = entity?.costPerMinute ?: 1.0
+        overlayMode = OVERLAY_SHIELD
+        shieldPackage = target.packageName
+        QaDebugLog.log("shield show pkg=${target.packageName} bounds=${target.bounds}")
+        overlayController.showFloatingWindowShield(
+            blockedPackage = target.packageName,
+            appLabel = appLabel,
+            ratePerMin = ratePerMin,
+            onClose = {
+                QaDebugLog.log("shield Close Window clicked pkg=${target.packageName}")
+                runCloseAttempt(target.packageName, alsoHomeIfStillFloating = true, onFinished = {})
+            },
+            onUnlock = {
+                QaDebugLog.log("shield Pay to Unlock clicked pkg=${target.packageName}")
+                runCloseAttempt(target.packageName, alsoHomeIfStillFloating = false) { stillOpen ->
+                    if (!stillOpen) {
+                        shieldSuppressedUntil = SystemClock.elapsedRealtime() + 2500L
+                        dismissOverlay()
+                        launchLockScreen(target.packageName)
+                    } else {
+                        Toast.makeText(
+                            this@AppBlockerAccessibilityService,
+                            "Close the floating window first, then tap Pay to Unlock.",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
-            } finally {
-                floating.window.recycleSafely()
+            },
+            onShown = { attached ->
+                QaDebugLog.log("shield attach=$attached pkg=${target.packageName}")
+                if (!attached && overlayMode == OVERLAY_SHIELD && !snapshot.isEmergencyOrLockscreen) {
+                    dismissOverlay()
+                    launchLockScreen(target.packageName)
+                }
             }
-            floatingStillVisible = hasBlockedFloatingWindow(blockedPackages)
-        }
-
-        if (floatingStillVisible && floatingPkg != null) {
-            maybeShowShield(floatingPkg)
-        } else if (overlayMode == OVERLAY_SHIELD) {
-            dismissOverlay()
-        }
-
-        val foreground = currentForegroundPackage ?: FocusSessionCoordinator.lastForegroundPackage
-        if (foreground != null) {
-            checkTamperProtection(foreground)
-        }
+        )
+        startShieldWatchdog()
     }
 
-    private fun dismissFloatingWindowIfNeeded(packageName: String) {
-        val windowInfo = findBlockedFloatingWindow(setOf(packageName)) ?: return
-        try {
-            MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
-            attemptDismissFloatingWindow(windowInfo)
-        } finally {
-            windowInfo.window.recycleSafely()
-        }
+    private fun startShieldWatchdog() {
+        if (shieldWatchdogRunning) return
+        shieldWatchdogRunning = true
+        shieldHandler.removeCallbacks(shieldWatchdogTick)
+        shieldHandler.postDelayed(shieldWatchdogTick, 750L)
+    }
+
+    private fun maybeAutoCloseFloating(target: FloatingTarget, now: Long) {
+        if (autoCloseAttemptedForAppearance) return
+        if (now - lastAutoCloseMillis < 1500L) return
+        autoCloseAttemptedForAppearance = true
+        lastAutoCloseMillis = now
+        QaDebugLog.log("shield auto close attempt pkg=${target.packageName}")
+        runCloseAttempt(target.packageName, alsoHomeIfStillFloating = false, onFinished = {})
     }
 
     /**
-     * Detects PiP or ANY smaller-than-screen application window (OnePlus Flexible Window,
-     * Samsung Pop-up View, Xiaomi Floating Window) owned by a blocked package.
-     * Caller owns [FloatingWindowInfo.window] and must recycle it in finally.
+     * Hides the shield for 120ms, attempts node click or one top-right tap gesture,
+     * optionally presses Home, then re-checks after 250ms and restores the shield
+     * immediately if the blocked floating window is still present.
      */
-    private fun findBlockedFloatingWindow(blockedPackages: Set<String>): FloatingWindowInfo? {
-        if (blockedPackages.isEmpty()) return null
-        val allWindows = try { windows } catch (_: Throwable) { null } ?: return null
-        var result: FloatingWindowInfo? = null
-        try {
-            val metrics = resources.displayMetrics
-            val minWidth = metrics.widthPixels * 0.92f
-            val minHeight = metrics.heightPixels * 0.92f
-            for (window in allWindows) {
+    private fun runCloseAttempt(
+        packageName: String,
+        alsoHomeIfStillFloating: Boolean,
+        onFinished: (Boolean) -> Unit
+    ) {
+        shieldCloseInProgress = true
+        if (overlayMode == OVERLAY_SHIELD && shieldPackage == packageName) {
+            overlayController.dismiss()
+        }
+        shieldSuppressedUntil = SystemClock.elapsedRealtime() + 120L
+        shieldHandler.postDelayed({
+            val snapshot = inspectWindowSnapshot()
+            val targets = snapshot.blockedFloatingWindows.filter { it.packageName == packageName }
+            var attempted = false
+            for (target in targets) {
+                if (attemptCloseFloatingTarget(target, snapshot.allWindows)) attempted = true
+            }
+            val immediateStillOpen = snapshot.blockedFloatingWindows.any { it.packageName == packageName }
+            snapshot.release()
+            QaDebugLog.log(
+                "shield close attempt pkg=$packageName targets=${targets.size} " +
+                    "attempted=$attempted stillOpen=$immediateStillOpen"
+            )
+            if (alsoHomeIfStillFloating && immediateStillOpen) {
+                performGlobalAction(GLOBAL_ACTION_HOME)
+            }
+            shieldHandler.postDelayed({
+                val recheck = inspectWindowSnapshot()
+                val stillOpen = recheck.blockedFloatingWindows.any { it.packageName == packageName }
+                val emergency = recheck.isEmergencyOrLockscreen
+                val restoreTarget = recheck.blockedFloatingWindows.firstOrNull()
+                recheck.release()
+                shieldCloseInProgress = false
+                shieldSuppressedUntil = 0L
+                QaDebugLog.log("shield close recheck pkg=$packageName stillOpen=$stillOpen emergency=$emergency")
+                if (stillOpen && !emergency && restoreTarget != null) {
+                    maybeShowShield(recheck, restoreTarget, SystemClock.elapsedRealtime())
+                    startShieldWatchdog()
+                } else if (overlayMode == OVERLAY_SHIELD) {
+                    dismissOverlay()
+                }
+                onFinished(stillOpen && !emergency)
+            }, 250L)
+        }, 120L)
+    }
+
+    private fun attemptCloseFloatingTarget(
+        target: FloatingTarget,
+        allWindows: List<AccessibilityWindowInfo>
+    ): Boolean {
+        var handled = false
+        val density = resources.displayMetrics.density
+        val corner = Rect(
+            (target.bounds.right - 80f * density).toInt(),
+            (target.bounds.top - 16f * density).toInt(),
+            (target.bounds.right + 16f * density).toInt(),
+            (target.bounds.top + 80f * density).toInt()
+        )
+        // 1. Click close/dismiss node across ALL windows overlapping the top-right corner.
+        for (window in allWindows) {
+            try {
+                val type = window.type
+                if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                    type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                ) {
+                    continue
+                }
+                val windowBounds = Rect()
+                @Suppress("DEPRECATION")
+                window.getBoundsInScreen(windowBounds)
+                if (!Rect.intersects(windowBounds, corner)) continue
+                val root = try { window.root } catch (_: Throwable) { null } ?: continue
                 try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                        window.type != AccessibilityWindowInfo.TYPE_APPLICATION
-                    ) {
-                        continue
-                    }
-                    val root = window.root ?: continue
-                    val pkg = try {
-                        root.packageName?.toString()
-                    } finally {
-                        root.recycleSafely()
-                    } ?: continue
-                    if (pkg !in blockedPackages) continue
-                    val bounds = Rect()
-                    @Suppress("DEPRECATION")
-                    window.getBoundsInScreen(bounds)
-                    val isSmallerThanScreen = !bounds.isEmpty() &&
-                        (bounds.width() < minWidth || bounds.height() < minHeight)
-                    val isPip = try {
-                        window.isInPictureInPictureMode
-                    } catch (_: Throwable) {
-                        false
-                    }
-                    if (isPip || isSmallerThanScreen) {
-                        result = FloatingWindowInfo(window, pkg, bounds)
+                    if (findAndClickCloseNode(root, target.bounds)) {
+                        handled = true
                         break
                     }
-                } catch (_: Throwable) {
-                    // Ignore individual window read failures.
+                } finally {
+                    root.recycleSafely()
                 }
+            } catch (_: Throwable) {
+                // Ignore individual window failures.
             }
-        } finally {
-            allWindows.forEach { window -> if (window !== result?.window) window.recycleSafely() }
         }
-        return result
+
+        // 2. Best-effort single top-right tap gesture, only after re-verifying the window exists.
+        if (!handled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && canPerformGestures) {
+            val recheck = inspectWindowSnapshot()
+            val stillExists = recheck.blockedFloatingWindows.any { it.packageName == target.packageName }
+            recheck.release()
+            if (stillExists) {
+                val x = (target.bounds.right - 22f * density).coerceAtLeast(0f)
+                val y = (target.bounds.top + 20f * density).coerceAtLeast(0f)
+                val path = Path().apply { moveTo(x, y) }
+                val gesture = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0L, 80L))
+                    .build()
+                shieldHandler.post {
+                    try { dispatchGesture(gesture, null, null) } catch (_: Throwable) { }
+                }
+                handled = true
+                QaDebugLog.log("shield top-right tap dispatched pkg=${target.packageName} at ($x,$y)")
+            }
+        }
+        return handled
     }
 
-    private fun hasBlockedFloatingWindow(blockedPackages: Set<String>): Boolean {
-        val floating = findBlockedFloatingWindow(blockedPackages) ?: return false
-        return try {
-            true
-        } finally {
-            floating.window.recycleSafely()
-        }
-    }
-
-    private fun attemptDismissFloatingWindow(info: FloatingWindowInfo): Boolean {
-        val root = try { info.window.root } catch (_: Throwable) { null } ?: return false
-        var closeNode: AccessibilityNodeInfo? = null
-        var handled = false
-        try {
-            closeNode = findCloseOrDismissNode(root, info.bounds)
-            if (closeNode != null) {
-                handled = try {
-                    closeNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                } catch (_: Throwable) {
-                    false
-                }
-                if (!handled) {
-                    var parent = try { closeNode.parent } catch (_: Throwable) { null }
-                    while (parent != null) {
-                        try {
-                            if (parent.isClickable &&
-                                parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            ) {
-                                handled = true
-                                break
-                            }
-                        } catch (_: Throwable) {
-                            // Continue up the hierarchy.
-                        }
-                        val next = try { parent.parent } catch (_: Throwable) { null }
-                        parent.recycleSafely()
-                        parent = next
-                    }
-                }
-            }
-            if (!handled) {
-                swipeOffNearestEdge(info.window, info.bounds)
-            }
-            return handled
-        } finally {
-            root.recycleSafely()
-            if (closeNode != null && closeNode !== root) closeNode.recycleSafely()
-        }
-    }
-
-    private fun findCloseOrDismissNode(
-        root: AccessibilityNodeInfo,
-        windowBounds: Rect
-    ): AccessibilityNodeInfo? {
+    private fun findAndClickCloseNode(root: AccessibilityNodeInfo, windowBounds: Rect): Boolean {
         val obtained = mutableListOf<AccessibilityNodeInfo>()
-        var found: AccessibilityNodeInfo? = null
-        return try {
+        try {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
             val visited = HashSet<Int>()
-            visited.add(System.identityHashCode(root))
             queue.add(root)
-
+            visited.add(System.identityHashCode(root))
             while (queue.isNotEmpty()) {
                 val node = queue.removeFirst()
-                if (isCloseOrDismissNode(node, windowBounds) && node.isClickable) {
-                    found = node
-                    break
+                if (isCloseOrDismissNode(node, windowBounds) &&
+                    tryClickNodeOrParent(node, root, obtained)
+                ) {
+                    return true
                 }
-                val parent = try { node.parent } catch (_: Throwable) { null }
-                if (parent != null) {
-                    obtained.add(parent)
-                    if (visited.add(System.identityHashCode(parent)) &&
-                        isCloseOrDismissNode(parent, windowBounds) &&
-                        parent.isClickable
-                    ) {
-                        found = parent
-                        break
-                    }
-                }
-                val count = try { node.childCount } catch (_: Throwable) { 0 }
-                for (i in 0 until count) {
-                    val child = try { node.getChild(i) } catch (_: Throwable) { null }
-                    if (child != null) {
-                        obtained.add(child)
-                        if (visited.add(System.identityHashCode(child))) {
-                            queue.add(child)
-                        }
-                    }
+                val childCount = try { node.childCount } catch (_: Throwable) { 0 }
+                for (i in 0 until childCount) {
+                    val child = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+                    obtained.add(child)
+                    if (visited.add(System.identityHashCode(child))) queue.add(child)
                 }
             }
-            found
+            return false
         } finally {
+            val recycled = HashSet<Int>()
             obtained.forEach { node ->
-                if (node !== found && node !== root) node.recycleSafely()
+                if (recycled.add(System.identityHashCode(node))) node.recycleSafely()
             }
         }
+    }
+
+    private fun tryClickNodeOrParent(
+        node: AccessibilityNodeInfo,
+        root: AccessibilityNodeInfo,
+        obtained: MutableList<AccessibilityNodeInfo>
+    ): Boolean {
+        var current: AccessibilityNodeInfo? = node
+        val visited = HashSet<Int>()
+        while (current != null && visited.add(System.identityHashCode(current))) {
+            try {
+                if (current.isClickable && current.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                    return true
+                }
+            } catch (_: Throwable) {
+                // Try parent.
+            }
+            val parent = try { current.parent } catch (_: Throwable) { null }
+            if (current !== root && current !== node) obtained.add(current)
+            current = parent
+        }
+        return false
     }
 
     private fun isCloseOrDismissNode(node: AccessibilityNodeInfo, windowBounds: Rect): Boolean {
@@ -448,102 +829,109 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             bounds.top <= windowBounds.top + maxButton
     }
 
-    private fun swipeOffNearestEdge(window: AccessibilityWindowInfo, bounds: Rect) {
-        try {
-            if (bounds.isEmpty) return
-            val metrics = resources.displayMetrics
-            val leftDist = bounds.left
-            val rightDist = metrics.widthPixels - bounds.right
-            val topDist = bounds.top
-            val bottomDist = metrics.heightPixels - bounds.bottom
-            val path = Path()
-            val cy = bounds.centerY().toFloat()
-            val cx = bounds.centerX().toFloat()
-            when (minOf(leftDist, rightDist, topDist, bottomDist)) {
-                leftDist -> {
-                    path.moveTo((bounds.left + 16).toFloat(), cy)
-                    path.lineTo(-60f, cy)
-                }
-                rightDist -> {
-                    path.moveTo((bounds.right - 16).toFloat(), cy)
-                    path.lineTo((metrics.widthPixels + 60).toFloat(), cy)
-                }
-                topDist -> {
-                    path.moveTo(cx, (bounds.top + 16).toFloat())
-                    path.lineTo(cx, -60f)
-                }
-                else -> {
-                    path.moveTo(cx, (bounds.bottom - 16).toFloat())
-                    path.lineTo(cx, (metrics.heightPixels + 60).toFloat())
-                }
+    // ------------------------------------------------------------------
+    // Deep Focus 5-second grace warning (state-based 500ms watchdog)
+    // ------------------------------------------------------------------
+
+    private fun isGraceWatchdogNeeded(): Boolean {
+        val running = FocusSessionCoordinator.state.value as? FocusSessionState.Running ?: return false
+        return running.strictAppLock &&
+            DeepFocusAllowlist.isAllowlistEnabled(this@AppBlockerAccessibilityService)
+    }
+
+    private fun syncGraceWatchdog() {
+        if (isGraceWatchdogNeeded()) {
+            if (!graceWatchdogRunning) {
+                graceWatchdogRunning = true
+                graceHandler.removeCallbacks(graceWatchdogTick)
+                graceHandler.post(graceWatchdogTick)
             }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
-                .build()
-            Handler(Looper.getMainLooper()).post {
-                try { dispatchGesture(gesture, null, null) } catch (_: Throwable) { }
-            }
-        } catch (_: Throwable) {
-            // Ignore gesture failures.
+        } else {
+            stopGraceWatchdog()
+            cancelGraceWarning()
         }
     }
 
-    private fun maybeShowShield(packageName: String) {
-        if (overlayMode == OVERLAY_GRACE) return
-        if (SystemClock.elapsedRealtime() < shieldSuppressedUntil) return
-        if (overlayMode == OVERLAY_SHIELD && shieldPackage == packageName) return
-        dismissOverlay()
-
-        val entity = blockedAppsCache[packageName]
-        val appLabel = entity?.appName ?: try {
-            packageManager.getApplicationInfo(packageName, 0).loadLabel(packageManager).toString()
-        } catch (_: Throwable) {
-            packageName
-        }
-        val ratePerMin = entity?.costPerMinute ?: 1.0
-        overlayMode = OVERLAY_SHIELD
-        shieldPackage = packageName
-        overlayController.showFloatingWindowShield(
-            blockedPackage = packageName,
-            appLabel = appLabel,
-            ratePerMin = ratePerMin,
-            onClose = {
-                dismissOverlay()
-                performGlobalAction(GLOBAL_ACTION_HOME)
-            },
-            onUnlock = {
-                shieldSuppressedUntil = SystemClock.elapsedRealtime() + 2500L
-                dismissOverlay()
-                launchLockScreen(packageName)
-            },
-            onShown = { attached ->
-                if (!attached && overlayMode == OVERLAY_SHIELD) {
-                    dismissOverlay()
-                    launchLockScreen(packageName)
-                }
-            }
-        )
+    private fun stopGraceWatchdog() {
+        graceWatchdogRunning = false
+        graceHandler.removeCallbacks(graceWatchdogTick)
     }
 
-    private fun enforceDeepFocusOnForeground(pkg: String) {
-        val running = FocusSessionCoordinator.state.value as? FocusSessionState.Running
-        if (running == null || !running.strictAppLock ||
-            !DeepFocusAllowlist.isAllowlistEnabled(this@AppBlockerAccessibilityService) ||
-            DeepFocusAllowlist.isAllowedDuringDeepFocus(this@AppBlockerAccessibilityService, pkg)
-        ) {
+    private fun evaluateDeepFocusSnapshot(snapshot: WindowSnapshot, now: Long) {
+        if (!isGraceWatchdogNeeded()) {
+            cancelGraceWarning()
+            return
+        }
+        val top = snapshot.topAppPackage
+        if (snapshot.isEmergencyOrLockscreen || top == null) {
+            if (graceActive) {
+                QaDebugLog.log("grace paused emergency=${snapshot.isEmergencyOrLockscreen} top=$top")
+            }
+            cancelGraceWarning()
+            return
+        }
+        val allowed = top == packageName ||
+            top in snapshot.homePackages ||
+            DeepFocusAllowlist.isAllowedDuringDeepFocus(this@AppBlockerAccessibilityService, top)
+        if (allowed) {
+            if (graceActive) QaDebugLog.log("grace cancelled returned=$top")
             cancelGraceWarning()
             return
         }
 
-        if (graceActive && graceOffendingPackage == pkg) return
-        cancelGraceWarning()
-        graceActive = true
-        graceOffendingPackage = pkg
-        FocusSessionCoordinator.graceWarningActive = true
-        overlayMode = OVERLAY_GRACE
-        val reason = "Strict App Lock triggered: stayed on a non-allowed app during Deep Focus."
+        if (!graceActive) {
+            startGraceWarning(top, now)
+            return
+        }
 
+        // Countdown is deadline-based: systemui / IME / overlay events never reset it.
+        if (top != graceOffendingPackage) {
+            graceOffendingPackage = top
+            QaDebugLog.log("grace offending switched to $top (deadline preserved)")
+            overlayController.updateGraceAppLabel(appLabelFor(top))
+        }
+        val remainingMs = graceDeadlineElapsedMs - now
+        val remainingSeconds = ceil(remainingMs / 1000.0).toInt().coerceIn(1, 5)
+        if (remainingSeconds != graceLastShownSeconds) {
+            graceLastShownSeconds = remainingSeconds
+            overlayController.updateGraceWarning(remainingSeconds)
+            QaDebugLog.log("grace tick ${remainingSeconds}s top=$top")
+        }
+        if (remainingMs <= 0L) {
+            // Fresh ground-truth re-read at 0s before any forfeit.
+            val fresh = inspectWindowSnapshot()
+            val finalTop = fresh.topAppPackage
+            val stillUnallowed = !fresh.isEmergencyOrLockscreen &&
+                finalTop != null &&
+                finalTop != packageName &&
+                finalTop !in fresh.homePackages &&
+                !DeepFocusAllowlist.isAllowedDuringDeepFocus(this@AppBlockerAccessibilityService, finalTop)
+            fresh.release()
+            cancelGraceWarning()
+            if (stillUnallowed) {
+                QaDebugLog.log("grace forfeit top=$finalTop")
+                FocusForegroundService.forfeitStrict(
+                    this@AppBlockerAccessibilityService,
+                    GRACE_FORFEIT_REASON
+                )
+            } else {
+                QaDebugLog.log("grace expired but top now allowed/emergency=$finalTop")
+            }
+        }
+    }
+
+    private fun startGraceWarning(topPackage: String, now: Long) {
+        graceActive = true
+        graceDeadlineElapsedMs = now + 5000L
+        graceLastShownSeconds = 5
+        graceOffendingPackage = topPackage
+        FocusSessionCoordinator.graceWarningActive = true
+        QaDebugLog.log("grace start top=$topPackage 5s")
+        if (overlayMode == OVERLAY_SHIELD) return
+
+        overlayMode = OVERLAY_GRACE
         overlayController.showGraceWarning(
+            appLabel = appLabelFor(topPackage),
             seconds = 5,
             onGoBack = {
                 cancelGraceWarning()
@@ -555,24 +943,29 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             },
             onForfeit = {
                 cancelGraceWarning()
-                FocusForegroundService.forfeitStrict(this@AppBlockerAccessibilityService, reason)
+                FocusForegroundService.forfeitStrict(this@AppBlockerAccessibilityService, GRACE_FORFEIT_REASON)
             },
             onShown = { attached ->
-                if (!attached && graceActive && graceOffendingPackage == pkg) {
-                    cancelGraceWarning()
-                    FocusForegroundService.forfeitStrict(this@AppBlockerAccessibilityService, reason)
+                QaDebugLog.log("grace overlay attached=$attached")
+                if (!attached) {
+                    Toast.makeText(
+                        this@AppBlockerAccessibilityService,
+                        "Return to FocusVault — Deep Focus warning could not be displayed.",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         )
     }
 
     private fun cancelGraceWarning() {
+        graceActive = false
+        graceDeadlineElapsedMs = 0L
+        graceLastShownSeconds = -1
         graceOffendingPackage = null
+        FocusSessionCoordinator.graceWarningActive = false
         if (overlayMode == OVERLAY_GRACE) {
             dismissOverlay()
-        } else {
-            graceActive = false
-            FocusSessionCoordinator.graceWarningActive = false
         }
     }
 
@@ -580,72 +973,133 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         overlayMode = OVERLAY_NONE
         shieldPackage = null
         graceActive = false
+        graceDeadlineElapsedMs = 0L
+        graceLastShownSeconds = -1
         graceOffendingPackage = null
         FocusSessionCoordinator.graceWarningActive = false
+        stopShieldWatchdog()
         overlayController.dismiss()
     }
 
-    private fun checkTamperProtection(foregroundPkg: String) {
-        if (foregroundPkg !in TAMPER_SETTINGS_PACKAGES) return
+    // ------------------------------------------------------------------
+    // Always-on Tamper Protection when enabled
+    // ------------------------------------------------------------------
+
+    private fun checkTamperProtection(
+        snapshot: WindowSnapshot,
+        event: AccessibilityEvent,
+        now: Long
+    ) {
+        val top = snapshot.topAppPackage ?: return
+        if (top !in snapshot.settingsPackages) return
+        if (snapshot.isEmergencyOrLockscreen) return
         if (!TamperProtection.isEnabled(this@AppBlockerAccessibilityService)) return
-        val running = FocusSessionCoordinator.state.value as? FocusSessionState.Running
-        if (!isBlockLockActive() && running?.strictAppLock != true) return
-
-        val now = SystemClock.elapsedRealtime()
         if (now - lastTamperBackMillis < 1000L) return
-        val appLabel = try {
-            applicationInfo.loadLabel(packageManager).toString()
-        } catch (_: Throwable) {
-            "FocusVault"
-        }
-        if (!hasTamperPageText(appLabel)) return
 
+        val trigger = findTamperTrigger(snapshot.allWindows, event) ?: return
         lastTamperBackMillis = now
-        tamperTriggerCount++
-        if (tamperTriggerCount >= 2) {
-            performGlobalAction(GLOBAL_ACTION_HOME)
-            tamperTriggerCount = 0
+        tamperTriggerCount = if (now - lastTamperTriggerMillis <= 3000L) {
+            tamperTriggerCount + 1
         } else {
-            performGlobalAction(GLOBAL_ACTION_BACK)
+            1
         }
-        Toast.makeText(
-            this@AppBlockerAccessibilityService,
-            "Tamper Protection active — locked until Block Lock expires.",
-            Toast.LENGTH_SHORT
-        ).show()
+        lastTamperTriggerMillis = now
+        val action = if (tamperTriggerCount >= 2) {
+            tamperTriggerCount = 0
+            GLOBAL_ACTION_HOME
+        } else {
+            GLOBAL_ACTION_BACK
+        }
+        performGlobalAction(action)
+
+        val isBlockLock = isBlockLockActive()
+        val isFocus = isGraceWatchdogNeeded()
+        val toast = if (isBlockLock || isFocus) {
+            "Can't change FocusVault settings while Block Lock or Deep Focus is active."
+        } else {
+            "Turn off Tamper Protection in FocusVault Settings first."
+        }
+        QaDebugLog.log(
+            "tamper trigger top=$top reason=${trigger.reason} " +
+                "action=${if (action == GLOBAL_ACTION_HOME) "HOME" else "BACK"} " +
+                "blockLock=$isBlockLock focus=$isFocus"
+        )
+        Toast.makeText(this@AppBlockerAccessibilityService, toast, Toast.LENGTH_SHORT).show()
     }
 
-    private fun hasTamperPageText(appLabel: String): Boolean {
-        val windows = try { windows } catch (_: Throwable) { null } ?: return false
-        var matched = false
-        try {
-            for (window in windows) {
+    private fun findTamperTrigger(
+        allWindows: List<AccessibilityWindowInfo>,
+        event: AccessibilityEvent
+    ): TamperTrigger? {
+        val eventClass = try { event.className?.toString().orEmpty().lowercase() } catch (_: Throwable) { "" }
+        val texts = mutableListOf<String>()
+        for (window in allWindows) {
+            try {
+                val type = window.type
+                if (type != AccessibilityWindowInfo.TYPE_APPLICATION &&
+                    type != AccessibilityWindowInfo.TYPE_APPLICATION_DIALOG &&
+                    type != AccessibilityWindowInfo.TYPE_APPLICATION_SUB_PANEL &&
+                    type != AccessibilityWindowInfo.TYPE_APPLICATION_PANEL
+                ) {
+                    continue
+                }
                 val root = try { window.root } catch (_: Throwable) { null } ?: continue
                 try {
-                    if (containsTamperText(root, appLabel)) {
-                        matched = true
-                        break
-                    }
+                    collectVisibleText(root, texts)
                 } finally {
                     root.recycleSafely()
                 }
+            } catch (_: Throwable) {
+                // Ignore individual window failures.
             }
-        } finally {
-            windows.forEach { it.recycleSafely() }
         }
-        return matched
+        val visibleText = (texts + eventClass).joinToString(" ").lowercase()
+        if (!visibleText.contains("focusvault") && !visibleText.contains(packageName.lowercase())) {
+            return null
+        }
+        // Never block the first-time "Activate" Device Admin confirmation.
+        if ("activate" in visibleText && "deactivate" !in visibleText) return null
+
+        // Never block shared multi-app lists without a destructive FocusVault dialog.
+        val mentionsSharedList = listOf(
+            "downloaded apps", "device admin apps", "all apps", "select an app",
+            "choose an app", "app list", "installed apps"
+        ).any { visibleText.contains(it) }
+        if (mentionsSharedList) {
+            val unrelatedPackages = PACKAGE_TOKEN_REGEX.findAll(visibleText)
+                .map { it.value }
+                .filter {
+                    !it.contains("focusvault") &&
+                        !it.startsWith("com.android.") &&
+                        !it.startsWith("com.google.android.")
+                }
+                .toSet()
+            val hasDestructiveDialog = eventClass.contains("DeviceAdminAdd", ignoreCase = true) ||
+                "force stop" in visibleText || "uninstall" in visibleText ||
+                "clear data" in visibleText || "clear storage" in visibleText ||
+                "deactivate" in visibleText || "is active" in visibleText ||
+                "this admin app" in visibleText
+            if (unrelatedPackages.size >= 2 || !hasDestructiveDialog) return null
+        }
+
+        val deviceAdminDeactivate = eventClass.contains("DeviceAdminAdd", ignoreCase = true) &&
+            listOf("deactivate", "is active", "this admin app").any { visibleText.contains(it) }
+        val destructiveToken = TAMPER_STOP_TOKENS.firstOrNull { visibleText.contains(it) }
+        return when {
+            deviceAdminDeactivate -> TamperTrigger("device_admin_deactivate")
+            destructiveToken != null -> TamperTrigger(destructiveToken)
+            else -> null
+        }
     }
 
-    private fun containsTamperText(root: AccessibilityNodeInfo, appLabel: String): Boolean {
-        val label = appLabel.lowercase()
+    private fun collectVisibleText(root: AccessibilityNodeInfo, output: MutableList<String>) {
         val obtained = mutableListOf<AccessibilityNodeInfo>()
-        return try {
+        try {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
-            queue.add(root)
             val visited = HashSet<Int>()
+            queue.add(root)
+            visited.add(System.identityHashCode(root))
             var checked = 0
-            var hasAppLabel = false
-            var hasKeyword = false
             while (queue.isNotEmpty() && checked < 400) {
                 val node = queue.removeFirst()
                 if (!visited.add(System.identityHashCode(node))) continue
@@ -653,33 +1107,30 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 val text = listOf(
                     try { node.text?.toString() } catch (_: Throwable) { null },
                     try { node.contentDescription?.toString() } catch (_: Throwable) { null }
-                ).filterNotNull().joinToString(" ").lowercase()
-                if (text.isNotBlank()) {
-                    if (text.contains(label)) hasAppLabel = true
-                    if (TAMPER_KEYWORDS.any { text.contains(it) }) hasKeyword = true
-                    if (hasAppLabel && hasKeyword) return true
-                }
-                val count = try { node.childCount } catch (_: Throwable) { 0 }
-                for (i in 0 until count) {
-                    val child = try { node.getChild(i) } catch (_: Throwable) { null }
-                    if (child != null) {
-                        obtained.add(child)
-                        queue.add(child)
-                    }
+                ).filterNotNull()
+                output.addAll(text)
+                val childCount = try { node.childCount } catch (_: Throwable) { 0 }
+                for (i in 0 until childCount) {
+                    val child = try { node.getChild(i) } catch (_: Throwable) { null } ?: continue
+                    obtained.add(child)
+                    queue.add(child)
                 }
             }
-            false
         } finally {
-            obtained.forEach { it.recycleSafely() }
+            val recycled = HashSet<Int>()
+            obtained.forEach { node ->
+                if (recycled.add(System.identityHashCode(node))) node.recycleSafely()
+            }
         }
     }
 
-    private fun shouldIgnorePackage(pkg: String): Boolean {
-        if (pkg == packageName) return true
-        if (pkg == "com.android.systemui") return true
-        if (pkg in homePackages) return true
-        if (pkg in imePackages) return true
-        return false
+    private fun appLabelFor(packageName: String, cachedLabel: String? = null): String {
+        if (!cachedLabel.isNullOrBlank()) return cachedLabel
+        return try {
+            packageManager.getApplicationInfo(packageName, 0).loadLabel(packageManager).toString()
+        } catch (_: Throwable) {
+            packageName
+        }
     }
 
     private fun loadImePackages(): Set<String> {
@@ -696,11 +1147,15 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     }
 
     override fun onInterrupt() {
+        stopGraceWatchdog()
+        stopShieldWatchdog()
         expirationJob?.cancel()
         dismissOverlay()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
+        stopGraceWatchdog()
+        stopShieldWatchdog()
         expirationJob?.cancel()
         dismissOverlay()
         return super.onUnbind(intent)
@@ -708,6 +1163,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         FocusSessionCoordinator.accessibilityMonitoring = false
+        stopGraceWatchdog()
+        stopShieldWatchdog()
         expirationJob?.cancel()
         dismissOverlay()
         serviceScope.cancel()
@@ -719,29 +1176,31 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         const val OVERLAY_SHIELD = 1
         const val OVERLAY_GRACE = 2
 
-        val TAMPER_SETTINGS_PACKAGES = setOf(
-            "com.android.settings",
-            "com.google.android.packageinstaller",
-            "com.android.packageinstaller",
-            "com.oplus.safecenter",
-            "com.coloros.safecenter",
-            "com.miui.securitycenter",
-            "com.samsung.android.lool"
-        )
+        const val GRACE_FORFEIT_REASON =
+            "Strict App Lock triggered: stayed on a non-allowed app during Deep Focus."
 
-        val TAMPER_KEYWORDS = listOf(
+        val PACKAGE_TOKEN_REGEX = Regex("[a-z0-9_]+(?:\\.[a-z0-9_]+){1,}")
+
+        val TAMPER_STOP_TOKENS = listOf(
+            "tapping stop",
+            "stop focusvault",
+            "about this function",
+            "shortcut",
             "force stop",
             "clear storage",
             "clear data",
+            "storage usage",
             "uninstall",
             "deactivate",
-            "device admin",
-            "accessibility",
-            "notification access",
-            "display over other apps",
+            "disable",
+            "revoke",
             "allow restricted",
+            "display over other apps",
+            "notification access",
             "app info",
-            "storage usage"
+            "modify system",
+            "background activity",
+            "auto-launch"
         )
     }
 }
