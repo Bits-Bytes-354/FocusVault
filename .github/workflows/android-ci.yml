@@ -29,7 +29,10 @@ jobs:
         uses: gradle/actions/setup-gradle@v6
 
       - name: Run unit tests and assemble debug + QA APKs
-        run: chmod +x ./gradlew && ./gradlew testDebugUnitTest assembleDebug assembleQa --no-daemon
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testDebugUnitTest assembleDebug --no-daemon
+          ./gradlew assembleQa --no-daemon
 
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
