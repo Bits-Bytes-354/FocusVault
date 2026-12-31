@@ -1,14 +1,20 @@
 package com.focusvault.wallet.data.repository
 
+import android.content.Context
 import android.os.SystemClock
+import android.provider.Settings
 import androidx.room.withTransaction
 import com.focusvault.wallet.data.local.FocusVaultDatabase
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
+import com.focusvault.wallet.data.local.entity.SettingsLockEntity
 import com.focusvault.wallet.data.local.entity.TransactionEntity
 import com.focusvault.wallet.data.local.entity.TransactionType
 import com.focusvault.wallet.data.local.entity.VirtualCardEntity
 import com.focusvault.wallet.data.local.entity.WalletEntity
 import com.focusvault.wallet.domain.EconomyCalculator
+import com.focusvault.wallet.domain.PolicyCheckResult
+import com.focusvault.wallet.domain.SettingsLockPolicy
+import com.focusvault.wallet.domain.SettingsLockState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -25,17 +31,138 @@ data class RelockResult(
 )
 
 class WalletRepository(
-    private val database: FocusVaultDatabase
+    private val database: FocusVaultDatabase,
+    private val context: Context? = null
 ) {
     private val walletDao = database.walletDao()
     private val cardDao = database.virtualCardDao()
     private val blockedAppDao = database.blockedAppDao()
     private val transactionDao = database.transactionDao()
+    private val settingsLockDao = database.settingsLockDao()
 
     val walletFlow: Flow<WalletEntity> = walletDao.observeWallet().map { it ?: WalletEntity() }
     val cardsFlow: Flow<List<VirtualCardEntity>> = cardDao.observeCards()
     val blockedAppsFlow: Flow<List<BlockedAppEntity>> = blockedAppDao.observeAll()
     val transactionsFlow: Flow<List<TransactionEntity>> = transactionDao.observeAll()
+    val settingsLockFlow: Flow<SettingsLockState> = settingsLockDao.observeLock().map {
+        (it ?: SettingsLockEntity()).toState()
+    }
+
+    private fun readBootCount(): Int {
+        return try {
+            val resolver = context?.contentResolver ?: return 0
+            Settings.Global.getInt(resolver, Settings.Global.BOOT_COUNT, 0)
+        } catch (_: Throwable) {
+            0
+        }
+    }
+
+    suspend fun getSettingsLockState(): SettingsLockState {
+        val entity = settingsLockDao.getLock() ?: return SettingsLockState()
+        val nowWall = System.currentTimeMillis()
+        // Advance lastSeenWallMs only when wall time moves forward meaningfully (>= 1 minute)
+        if (nowWall - entity.lastSeenWallMs >= 60_000L) {
+            val updated = entity.copy(lastSeenWallMs = nowWall)
+            settingsLockDao.upsert(updated)
+            return updated.toState()
+        }
+        return entity.toState()
+    }
+
+    suspend fun enableOrUpdateSettingsLock(
+        lockedUntilWallMs: Long,
+        allowEarlyUnlock: Boolean,
+        earlyUnlockFee: Double
+    ): OperationResult {
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val bootCount = readBootCount()
+        val normalizedFee = EconomyCalculator.roundCredits(earlyUnlockFee)
+
+        return database.withTransaction {
+            val currentEntity = settingsLockDao.getLock() ?: SettingsLockEntity()
+            val check = SettingsLockPolicy.validateLockUpdate(
+                current = currentEntity.toState(),
+                proposedUntilWallMs = lockedUntilWallMs,
+                proposedAllowEarlyUnlock = allowEarlyUnlock,
+                proposedEarlyUnlockFee = normalizedFee,
+                nowWallMs = nowWall,
+                nowElapsedMs = nowElapsed,
+                currentBootCount = bootCount
+            )
+            if (check is PolicyCheckResult.Denied) {
+                return@withTransaction OperationResult.Error(check.reason)
+            }
+
+            val remainingDurationMs = (lockedUntilWallMs - nowWall).coerceAtLeast(0L)
+            settingsLockDao.upsert(
+                SettingsLockEntity(
+                    id = 1,
+                    isEnabled = true,
+                    lockedUntilWallMs = lockedUntilWallMs,
+                    lockedUntilElapsedMs = nowElapsed + remainingDurationMs,
+                    bootCount = bootCount,
+                    lastSeenWallMs = maxOf(currentEntity.lastSeenWallMs, nowWall),
+                    allowEarlyUnlock = allowEarlyUnlock,
+                    earlyUnlockFee = normalizedFee
+                )
+            )
+            OperationResult.Success
+        }
+    }
+
+    suspend fun unlockSettingsEarly(): OperationResult {
+        ensureSeeded()
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val bootCount = readBootCount()
+
+        return database.withTransaction {
+            val lockEntity = settingsLockDao.getLock()
+                ?: return@withTransaction OperationResult.Error("Settings Lock is not active.")
+            val lockState = lockEntity.toState()
+            if (!SettingsLockPolicy.isLockActive(lockState, nowWall, nowElapsed, bootCount)) {
+                return@withTransaction OperationResult.Error("Settings Lock is not active.")
+            }
+            if (!lockState.allowEarlyUnlock) {
+                return@withTransaction OperationResult.Error("Early unlock is disabled for this Settings Lock.")
+            }
+
+            val wallet = walletDao.getWallet()
+                ?: return@withTransaction OperationResult.Error("Wallet not initialized.")
+            val fee = EconomyCalculator.roundCredits(lockState.earlyUnlockFee)
+            if (wallet.availableCredits < fee) {
+                return@withTransaction OperationResult.Error(
+                    "Need ${EconomyCalculator.formatCredits(fee)} to unlock settings early."
+                )
+            }
+
+            walletDao.upsert(
+                wallet.copy(
+                    availableCredits = EconomyCalculator.roundCredits(wallet.availableCredits - fee),
+                    totalSpentCredits = EconomyCalculator.roundCredits(wallet.totalSpentCredits + fee)
+                )
+            )
+            transactionDao.insert(
+                TransactionEntity(
+                    type = TransactionType.FEE_UNBLOCK_APP,
+                    title = "Early Settings Lock Buyout",
+                    amount = -fee,
+                    timestamp = nowWall,
+                    cardLast4 = null
+                )
+            )
+            settingsLockDao.upsert(
+                lockEntity.copy(
+                    isEnabled = false,
+                    lockedUntilWallMs = 0L,
+                    lockedUntilElapsedMs = 0L,
+                    lastSeenWallMs = maxOf(lockEntity.lastSeenWallMs, nowWall)
+                )
+            )
+            OperationResult.Success
+        }
+    }
 
     suspend fun ensureSeeded() {
         database.withTransaction {
@@ -121,14 +248,48 @@ class WalletRepository(
         }
     }
 
-    suspend fun updateAppCostPerMinute(packageName: String, costPerMinute: Double) {
-        val clamped = EconomyCalculator.roundCredits(costPerMinute.coerceIn(0.5, 25.0))
-        blockedAppDao.updateCostPerMinute(packageName, clamped)
+    suspend fun updateAppCostPerMinute(packageName: String, costPerMinute: Double): OperationResult {
+        val rounded = EconomyCalculator.roundCredits(costPerMinute.coerceAtLeast(0.5))
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val bootCount = readBootCount()
+
+        return database.withTransaction {
+            val app = blockedAppDao.getByPackage(packageName)
+                ?: return@withTransaction OperationResult.Error("App is not on the blocklist.")
+            val lockState = (settingsLockDao.getLock() ?: SettingsLockEntity()).toState()
+            val check = SettingsLockPolicy.validateRateChange(
+                state = lockState,
+                currentRate = app.costPerMinute,
+                newRate = rounded,
+                nowWallMs = nowWall,
+                nowElapsedMs = nowElapsed,
+                currentBootCount = bootCount
+            )
+            if (check is PolicyCheckResult.Denied) {
+                return@withTransaction OperationResult.Error(check.reason)
+            }
+            blockedAppDao.updateCostPerMinute(packageName, rounded)
+            OperationResult.Success
+        }
     }
 
     suspend fun removeBlockedAppWithFee(packageName: String): OperationResult {
         ensureSeeded()
+        val nowWall = System.currentTimeMillis()
+        val nowElapsed = SystemClock.elapsedRealtime()
+        val bootCount = readBootCount()
         return database.withTransaction {
+            val lockState = (settingsLockDao.getLock() ?: SettingsLockEntity()).toState()
+            val check = SettingsLockPolicy.validateRemoveBlockedApp(
+                state = lockState,
+                nowWallMs = nowWall,
+                nowElapsedMs = nowElapsed,
+                currentBootCount = bootCount
+            )
+            if (check is PolicyCheckResult.Denied) {
+                return@withTransaction OperationResult.Error(check.reason)
+            }
             val wallet = walletDao.getWallet() ?: return@withTransaction OperationResult.Error("Wallet not initialized.")
             val app = blockedAppDao.getByPackage(packageName)
                 ?: return@withTransaction OperationResult.Error("App is not on the blocklist.")
