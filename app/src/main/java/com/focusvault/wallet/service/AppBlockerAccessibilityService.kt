@@ -1,6 +1,7 @@
 package com.focusvault.wallet.service
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.Context
@@ -60,7 +61,9 @@ private data class WindowSnapshot(
     fun release() {
         val seen = HashSet<Int>()
         for (window in allWindows) {
-            if (seen.add(System.identityHashCode(window))) window.recycleSafely()
+            if (seen.add(System.identityHashCode(window))) {
+                try { @Suppress("DEPRECATION") window.recycle() } catch (_: Exception) { }
+            }
         }
     }
 }
@@ -151,7 +154,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 val appUnlocked = pkg != null &&
                     (blockedAppsCache[pkg]?.let { SystemClock.elapsedRealtime() < it.unlockedUntilElapsedRealtime } == true)
                 if (floating.isEmpty() || snapshot.isEmergencyOrLockscreen || screenOff ||
-                    appUnlocked || (pkg != null && pkg !in blockedAppsCache)
+                    appUnlocked || (pkg != null && !blockedAppsCache.containsKey(pkg))
                 ) {
                     QaDebugLog.log(
                         "shield watchdog dismiss empty=${floating.isEmpty()} " +
@@ -447,7 +450,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             Intent(Settings.ACTION_SECURITY_SETTINGS),
             Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS),
             Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")),
-            Intent(Settings.ACTION_MANAGE_APP_PERMISSIONS, Uri.parse("package:$packageName")),
+            Intent("android.intent.action.MANAGE_APP_PERMISSIONS", Uri.parse("package:$packageName")),
             Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
             Intent(Intent.ACTION_UNINSTALL_PACKAGE, Uri.parse("package:$packageName"))
         )
@@ -626,6 +629,11 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         shieldHandler.postDelayed(shieldWatchdogTick, 750L)
     }
 
+    private fun stopShieldWatchdog() {
+        shieldWatchdogRunning = false
+        shieldHandler.removeCallbacks(shieldWatchdogTick)
+    }
+
     private fun maybeAutoCloseFloating(target: FloatingTarget, now: Long) {
         if (autoCloseAttemptedForAppearance) return
         if (now - lastAutoCloseMillis < 1500L) return
@@ -726,7 +734,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
 
         // 2. Best-effort single top-right tap gesture, only after re-verifying the window exists.
-        if (!handled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && canPerformGestures) {
+        val gesturesEnabled = ((serviceInfo?.capabilities ?: 0) and
+            AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        if (!handled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && gesturesEnabled) {
             val recheck = inspectWindowSnapshot()
             val stillExists = recheck.blockedFloatingWindows.any { it.packageName == target.packageName }
             recheck.release()
@@ -1036,10 +1046,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         for (window in allWindows) {
             try {
                 val type = window.type
+                if (type == AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY ||
+                    type == AccessibilityWindowInfo.TYPE_INPUT_METHOD
+                ) {
+                    continue
+                }
                 if (type != AccessibilityWindowInfo.TYPE_APPLICATION &&
-                    type != AccessibilityWindowInfo.TYPE_APPLICATION_DIALOG &&
-                    type != AccessibilityWindowInfo.TYPE_APPLICATION_SUB_PANEL &&
-                    type != AccessibilityWindowInfo.TYPE_APPLICATION_PANEL
+                    type != AccessibilityWindowInfo.TYPE_SYSTEM
                 ) {
                     continue
                 }
