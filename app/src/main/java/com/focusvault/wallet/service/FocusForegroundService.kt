@@ -66,14 +66,10 @@ class FocusForegroundService : Service(), SensorEventListener {
                 val isScreenOn = powerManager?.isInteractive ?: true
                 if (isScreenOn) {
                     val allowlistActive = DeepFocusAllowlist.isAllowlistEnabled(this@FocusForegroundService)
-                    val lastPkg = FocusSessionCoordinator.lastForegroundPackage
+                    // When Accessibility is monitoring, AppBlockerAccessibilityService
+                    // owns the 5-second grace warning for non-allowed apps.
                     val canDeferToAccessibility = allowlistActive &&
-                        FocusSessionCoordinator.accessibilityMonitoring &&
-                        lastPkg != null &&
-                        DeepFocusAllowlist.isAllowedDuringDeepFocus(
-                            this@FocusForegroundService,
-                            lastPkg
-                        )
+                        FocusSessionCoordinator.accessibilityMonitoring
                     if (!canDeferToAccessibility) {
                         val reason = if (allowlistActive && !FocusSessionCoordinator.accessibilityMonitoring) {
                             "Strict App Lock requires Accessibility Service to permit Allowed Apps; session forfeited."
@@ -121,6 +117,7 @@ class FocusForegroundService : Service(), SensorEventListener {
         motionWarningJob?.cancel()
         sessionEnded = false
         isWarningActive = false
+        FocusSessionCoordinator.graceWarningActive = false
         consecutiveMotionHits = 0
 
         totalMillis = durationMinutes * 60_000L
@@ -187,6 +184,7 @@ class FocusForegroundService : Service(), SensorEventListener {
     private fun completeSession() {
         if (sessionEnded) return
         sessionEnded = true
+        FocusSessionCoordinator.graceWarningActive = false
         cleanupSensorsAndJobs()
 
         val app = application as FocusVaultApp
@@ -248,6 +246,7 @@ class FocusForegroundService : Service(), SensorEventListener {
     private fun forfeitSession(reason: String) {
         if (sessionEnded) return
         sessionEnded = true
+        FocusSessionCoordinator.graceWarningActive = false
         cleanupSensorsAndJobs()
         FocusSessionCoordinator.updateState(FocusSessionState.Forfeited(reason))
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -356,6 +355,7 @@ class FocusForegroundService : Service(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        FocusSessionCoordinator.graceWarningActive = false
         ProcessLifecycleOwner.get().lifecycle.removeObserver(lifecycleObserver)
         cleanupSensorsAndJobs()
         serviceScope.cancel()

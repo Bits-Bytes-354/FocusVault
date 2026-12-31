@@ -49,6 +49,10 @@ object FocusSessionCoordinator {
     @Volatile
     var accessibilityMonitoring: Boolean = false
 
+    /** True while the 5-second Deep Focus grace countdown overlay is active. */
+    @Volatile
+    var graceWarningActive: Boolean = false
+
     fun updateState(newState: FocusSessionState) {
         _state.value = newState
     }
