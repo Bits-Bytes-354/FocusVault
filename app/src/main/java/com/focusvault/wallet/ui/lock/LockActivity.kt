@@ -55,6 +55,9 @@ import com.focusvault.wallet.MainActivity
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.data.local.entity.WalletEntity
 import com.focusvault.wallet.domain.EconomyCalculator
+import com.focusvault.wallet.domain.PermissionChecker
+import com.focusvault.wallet.service.FallbackAudioController
+import com.focusvault.wallet.service.MediaStopper
 import com.focusvault.wallet.ui.components.AppIconBadge
 import com.focusvault.wallet.ui.components.GooglePayCheckoutSheet
 import com.focusvault.wallet.ui.theme.CharcoalSurface
@@ -73,6 +76,7 @@ import kotlinx.coroutines.launch
 class LockActivity : FragmentActivity() {
 
     private val targetPackageState = mutableStateOf("")
+    private var fallbackAudioController: FallbackAudioController? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -121,8 +125,38 @@ class LockActivity : FragmentActivity() {
         finish()
     }
 
+    override fun onResume() {
+        super.onResume()
+        val targetedHandled = intent?.getBooleanExtra(EXTRA_TARGETED_MEDIA_HANDLED, false) == true
+        val shouldFallback = !PermissionChecker.hasNotificationAccess(this) ||
+            (!targetedHandled && MediaStopper.shouldFallbackWhenNoSession(this))
+        if (shouldFallback) {
+            releaseFallbackAudio()
+            FallbackAudioController(this).also {
+                fallbackAudioController = it
+                it.requestAndPauseAll()
+            }
+        }
+    }
+
+    override fun onStop() {
+        releaseFallbackAudio()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        releaseFallbackAudio()
+        super.onDestroy()
+    }
+
+    private fun releaseFallbackAudio() {
+        fallbackAudioController?.release()
+        fallbackAudioController = null
+    }
+
     companion object {
         const val EXTRA_PACKAGE_NAME = "extra_locked_package_name"
+        const val EXTRA_TARGETED_MEDIA_HANDLED = "extra_targeted_media_handled"
     }
 }
 

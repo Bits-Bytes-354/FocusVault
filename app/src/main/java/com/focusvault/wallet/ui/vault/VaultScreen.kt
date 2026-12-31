@@ -29,6 +29,8 @@ import androidx.compose.material.icons.rounded.AdminPanelSettings
 import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
@@ -82,6 +84,7 @@ import com.focusvault.wallet.domain.EconomyCalculator
 import com.focusvault.wallet.domain.PermissionChecker
 import com.focusvault.wallet.domain.ProtectionStatus
 import com.focusvault.wallet.domain.SettingsLockPolicy
+import com.focusvault.wallet.service.MediaStopper
 import com.focusvault.wallet.ui.components.AppIconBadge
 import com.focusvault.wallet.ui.theme.AmberGold
 import com.focusvault.wallet.ui.theme.CharcoalSurface
@@ -109,6 +112,13 @@ fun VaultScreen(
     val snackbarHostState = remember { SnackbarHostState() }
     var showLockDialog by remember { mutableStateOf(false) }
     var showEarlyUnlockDialog by remember { mutableStateOf(false) }
+    var hasNotificationAccess by remember {
+        mutableStateOf(PermissionChecker.hasNotificationAccess(context))
+    }
+    var showNotificationDisclosure by remember { mutableStateOf(false) }
+    var fallbackNoSession by remember {
+        mutableStateOf(MediaStopper.shouldFallbackWhenNoSession(context))
+    }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -120,6 +130,8 @@ fun VaultScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
                 viewModel.refreshProtectionStatus(context)
+                hasNotificationAccess = PermissionChecker.hasNotificationAccess(context)
+                fallbackNoSession = MediaStopper.shouldFallbackWhenNoSession(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -172,6 +184,20 @@ fun VaultScreen(
                     lockState = state.settingsLock,
                     onOpenLockDialog = { showLockDialog = true },
                     onOpenEarlyUnlockDialog = { showEarlyUnlockDialog = true }
+                )
+            }
+
+            // Media & Reliability Card
+            item {
+                MediaReliabilityCard(
+                    hasNotificationAccess = hasNotificationAccess,
+                    fallbackNoSession = fallbackNoSession,
+                    onToggleFallbackNoSession = { enabled ->
+                        MediaStopper.setFallbackWhenNoSession(context, enabled)
+                        fallbackNoSession = enabled
+                    },
+                    onRequestNotificationAccess = { showNotificationDisclosure = true },
+                    onOpenAppInfo = { context.startActivity(PermissionChecker.appInfoSettingsIntent(context)) }
                 )
             }
 
@@ -323,6 +349,42 @@ fun VaultScreen(
             onConfirm = { lockedUntilWallMs, allowEarlyUnlock, fee ->
                 showLockDialog = false
                 viewModel.enableOrTightenLock(lockedUntilWallMs, allowEarlyUnlock, fee)
+            }
+        )
+    }
+
+    // Notification Access Disclosure Dialog
+    if (showNotificationDisclosure) {
+        AlertDialog(
+            onDismissRequest = { showNotificationDisclosure = false },
+            containerColor = CharcoalSurface,
+            titleContentColor = CrispWhite,
+            textContentColor = CrispWhite,
+            title = { Text("Notification Access") },
+            text = {
+                Text(
+                    text = "Grant Notification Access so FocusVault pauses ONLY the blocked app. If you skip this, FocusVault falls back to pausing ALL playing audio (including music or podcasts).",
+                    color = SlateMuted
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showNotificationDisclosure = false
+                        context.startActivity(PermissionChecker.notificationListenerSettingsIntent())
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = EmeraldAccent,
+                        contentColor = ObsidianBg
+                    )
+                ) {
+                    Text("Continue to Settings")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNotificationDisclosure = false }) {
+                    Text("Keep Fallback", color = CrispWhite)
+                }
             }
         )
     }
@@ -595,6 +657,129 @@ private fun SettingsLockDialog(
             }
         }
     )
+}
+
+@Composable
+private fun MediaReliabilityCard(
+    hasNotificationAccess: Boolean,
+    fallbackNoSession: Boolean,
+    onToggleFallbackNoSession: (Boolean) -> Unit,
+    onRequestNotificationAccess: () -> Unit,
+    onOpenAppInfo: () -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val manufacturer = Build.MANUFACTURER.lowercase()
+    val restrictedSteps = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        "Android 13+ sideloaded Restricted Settings: try turning on Accessibility / Notification Access → open App Info → tap the ⋮ menu → Allow restricted settings → go back and toggle it on."
+    } else {
+        "Restricted Settings mainly applies to Android 13+ sideloaded installs."
+    }
+    val brandBatterySteps = when {
+        manufacturer in setOf("oneplus", "oppo", "realme") ->
+            "OnePlus / OPPO / realme: Allow background activity, Allow auto-launch, Lock in Recents, and disable \"Pause app activity if unused\"."
+        manufacturer in setOf("xiaomi", "redmi", "poco") ->
+            "Xiaomi / Redmi / POCO: Enable Autostart and set Battery saver to \"No restrictions\"."
+        manufacturer == "samsung" ->
+            "Samsung: Set Battery to \"Unrestricted\" and add FocusVault to \"Never sleeping apps\"."
+        else ->
+            "Pixel / others: Set Battery to \"Unrestricted\"."
+    }
+
+    Surface(
+        color = CharcoalSurface,
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, SlateBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Media & Reliability",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = CrispWhite
+                )
+                Text(
+                    text = if (hasNotificationAccess) "Targeted" else "Fallback",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (hasNotificationAccess) EmeraldAccent else AmberGold
+                )
+            }
+
+            Text(
+                text = if (hasNotificationAccess) {
+                    "Notification Access enabled • Pauses only the blocked app"
+                } else {
+                    "Fallback active • Pauses ALL playing audio"
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (hasNotificationAccess) EmeraldAccent else AmberGold
+            )
+
+            OutlinedButton(
+                onClick = onRequestNotificationAccess,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = if (hasNotificationAccess) "Manage Notification Access" else "Grant Notification Access",
+                    color = CrispWhite
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Pause all audio if blocked app has no media session",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = CrispWhite,
+                    modifier = Modifier.weight(1f)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = fallbackNoSession,
+                    onCheckedChange = onToggleFallbackNoSession
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { expanded = !expanded }
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Setup help (Restricted settings & Battery)",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = ElectricBlue,
+                    modifier = Modifier.weight(1f)
+                )
+                Icon(
+                    imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = ElectricBlue
+                )
+            }
+
+            if (expanded) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(text = restrictedSteps, style = MaterialTheme.typography.bodySmall, color = SlateMuted)
+                    Text(text = brandBatterySteps, style = MaterialTheme.typography.bodySmall, color = SlateMuted)
+                    TextButton(onClick = onOpenAppInfo) {
+                        Text("Open App Info", color = EmeraldAccent)
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

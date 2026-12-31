@@ -10,8 +10,10 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import com.focusvault.wallet.service.AppBlockerAccessibilityService
+import com.focusvault.wallet.service.FocusMediaNotificationListener
 import com.focusvault.wallet.service.FocusVaultDeviceAdminReceiver
 
 data class ProtectionStatus(
@@ -70,6 +72,32 @@ object PermissionChecker {
             true
         }
     }
+
+    fun hasNotificationAccess(context: Context): Boolean {
+        val expected = ComponentName(context, FocusMediaNotificationListener::class.java).flattenToString()
+        return try {
+            val enabled = NotificationManagerCompat.getEnabledListenerPackages(context)
+            enabled.any { it.equals(context.packageName, ignoreCase = true) }
+        } catch (_: Throwable) {
+            val enabled = Settings.Secure.getString(
+                context.contentResolver,
+                "enabled_notification_listeners"
+            ) ?: return false
+            enabled.split(':').any {
+                it.equals(expected, ignoreCase = true) ||
+                    it.startsWith("${context.packageName}/", ignoreCase = true)
+            }
+        }
+    }
+
+    fun notificationListenerSettingsIntent(): Intent =
+        Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+
+    fun appInfoSettingsIntent(context: Context): Intent =
+        Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.parse("package:${context.packageName}")
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     fun accessibilitySettingsIntent(): Intent =
         Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
