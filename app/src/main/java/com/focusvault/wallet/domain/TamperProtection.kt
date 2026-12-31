@@ -3,9 +3,9 @@ package com.focusvault.wallet.domain
 import android.content.Context
 
 /**
- * Optional always-on guard that blocks Android Settings / installer pages managing
+ * Optional guard that blocks Android Settings / installer pages managing
  * FocusVault's own permissions, Device Admin, Force Stop, Clear Data, or Uninstall
- * whenever enabled (UI disables turning it OFF during Block Lock or Deep Focus).
+ * while a Block Lock or strict Deep Focus session is active.
  *
  * Defaults to OFF so normal system settings are never affected unless opted in.
  */
