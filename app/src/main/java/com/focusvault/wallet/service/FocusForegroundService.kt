@@ -23,6 +23,7 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.focusvault.wallet.FocusVaultApp
 import com.focusvault.wallet.MainActivity
 import com.focusvault.wallet.R
+import com.focusvault.wallet.domain.DeepFocusAllowlist
 import com.focusvault.wallet.domain.EconomyCalculator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -64,7 +65,23 @@ class FocusForegroundService : Service(), SensorEventListener {
                 val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
                 val isScreenOn = powerManager?.isInteractive ?: true
                 if (isScreenOn) {
-                    forfeitSession("Strict App Lock triggered: you left FocusVault during an active session.")
+                    val allowlistActive = DeepFocusAllowlist.isAllowlistEnabled(this@FocusForegroundService)
+                    val lastPkg = FocusSessionCoordinator.lastForegroundPackage
+                    val canDeferToAccessibility = allowlistActive &&
+                        FocusSessionCoordinator.accessibilityMonitoring &&
+                        lastPkg != null &&
+                        DeepFocusAllowlist.isAllowedDuringDeepFocus(
+                            this@FocusForegroundService,
+                            lastPkg
+                        )
+                    if (!canDeferToAccessibility) {
+                        val reason = if (allowlistActive && !FocusSessionCoordinator.accessibilityMonitoring) {
+                            "Strict App Lock requires Accessibility Service to permit Study Apps; session forfeited."
+                        } else {
+                            "Strict App Lock triggered: you left FocusVault during an active session."
+                        }
+                        forfeitSession(reason)
+                    }
                 }
             }
         }

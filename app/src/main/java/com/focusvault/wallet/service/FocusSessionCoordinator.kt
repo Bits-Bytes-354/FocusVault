@@ -41,6 +41,14 @@ object FocusSessionCoordinator {
     private val _state = MutableStateFlow<FocusSessionState>(FocusSessionState.Idle)
     val state: StateFlow<FocusSessionState> = _state.asStateFlow()
 
+    /** Last external foreground package reported by the Accessibility Service. */
+    @Volatile
+    var lastForegroundPackage: String? = null
+
+    /** True while AppBlockerAccessibilityService is connected and reporting window changes. */
+    @Volatile
+    var accessibilityMonitoring: Boolean = false
+
     fun updateState(newState: FocusSessionState) {
         _state.value = newState
     }

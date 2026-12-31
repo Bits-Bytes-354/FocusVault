@@ -2,10 +2,16 @@ package com.focusvault.wallet.ui.focus
 
 import android.app.Application
 import android.content.Context
+import android.os.SystemClock
+import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.focusvault.wallet.FocusVaultApp
 import com.focusvault.wallet.data.local.entity.WalletEntity
+import com.focusvault.wallet.data.repository.InstalledAppInfo
+import com.focusvault.wallet.domain.DeepFocusAllowlist
+import com.focusvault.wallet.domain.PermissionChecker
+import com.focusvault.wallet.domain.SettingsLockPolicy
 import com.focusvault.wallet.service.FocusForegroundService
 import com.focusvault.wallet.service.FocusSessionCoordinator
 import com.focusvault.wallet.service.FocusSessionState
@@ -14,6 +20,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -37,6 +44,64 @@ class FocusViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _motionDetection = MutableStateFlow(false)
     val motionDetection: StateFlow<Boolean> = _motionDetection.asStateFlow()
+
+    private val _allowedApps = MutableStateFlow<Set<String>>(DeepFocusAllowlist.getAllowedApps(app))
+    val allowedApps: StateFlow<Set<String>> = _allowedApps.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<InstalledAppInfo>>(emptyList())
+    val installedApps: StateFlow<List<InstalledAppInfo>> = _installedApps.asStateFlow()
+
+    val blockedPackages: StateFlow<Set<String>> = repository.blockedAppsFlow
+        .map { list -> list.map { it.packageName }.toSet() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), emptySet())
+
+    val settingsLockActive: StateFlow<Boolean> = repository.settingsLockFlow
+        .map { state ->
+            val bootCount = try {
+                Settings.Global.getInt(app.contentResolver, Settings.Global.BOOT_COUNT, 0)
+            } catch (_: Throwable) {
+                0
+            }
+            SettingsLockPolicy.isLockActive(
+                state,
+                System.currentTimeMillis(),
+                SystemClock.elapsedRealtime(),
+                bootCount
+            )
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000L), false)
+
+    private val _accessibilityEnabled = MutableStateFlow(PermissionChecker.isAccessibilityEnabled(app))
+    val accessibilityEnabled: StateFlow<Boolean> = _accessibilityEnabled.asStateFlow()
+
+    init {
+        viewModelScope.launch {
+            _installedApps.value = app.installedAppsRepository.getLaunchableApps()
+        }
+    }
+
+    fun refreshAllowlistState() {
+        _allowedApps.value = DeepFocusAllowlist.getAllowedApps(app)
+        _accessibilityEnabled.value = PermissionChecker.isAccessibilityEnabled(app)
+        viewModelScope.launch {
+            _installedApps.value = app.installedAppsRepository.getLaunchableApps()
+        }
+    }
+
+    fun addAllowedApp(packageName: String): Boolean {
+        if (sessionState.value is FocusSessionState.Running) return false
+        if (settingsLockActive.value) return false
+        if (packageName in blockedPackages.value) return false
+        val added = DeepFocusAllowlist.addAllowedApp(app, packageName)
+        if (added) _allowedApps.value = DeepFocusAllowlist.getAllowedApps(app)
+        return added
+    }
+
+    fun removeAllowedApp(packageName: String) {
+        if (sessionState.value is FocusSessionState.Running) return
+        DeepFocusAllowlist.removeAllowedApp(app, packageName)
+        _allowedApps.value = DeepFocusAllowlist.getAllowedApps(app)
+    }
 
     fun selectMinutes(minutes: Int) {
         _selectedMinutes.value = minutes.coerceIn(5, 120)

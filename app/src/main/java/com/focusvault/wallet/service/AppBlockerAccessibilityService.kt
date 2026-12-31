@@ -15,6 +15,7 @@ import android.view.accessibility.AccessibilityWindowInfo
 import android.view.inputmethod.InputMethodManager
 import com.focusvault.wallet.FocusVaultApp
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
+import com.focusvault.wallet.domain.DeepFocusAllowlist
 import com.focusvault.wallet.ui.lock.LockActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -46,6 +47,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val app = application as FocusVaultApp
         homePackages = app.installedAppsRepository.getHomeLauncherPackages()
         imePackages = loadImePackages()
+        FocusSessionCoordinator.accessibilityMonitoring = true
 
         serviceScope.launch {
             app.walletRepository.blockedAppsFlow.collect { list ->
@@ -68,6 +70,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null || event.eventType != AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) return
         val pkg = event.packageName?.toString() ?: return
+        FocusSessionCoordinator.lastForegroundPackage = pkg
+        enforceDeepFocusOnForeground(pkg)
 
         if (shouldIgnorePackage(pkg)) {
             if (pkg in homePackages) {
@@ -290,6 +294,18 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         try { @Suppress("DEPRECATION") this?.recycle() } catch (_: Throwable) { }
     }
 
+    private fun enforceDeepFocusOnForeground(pkg: String) {
+        val running = FocusSessionCoordinator.state.value as? FocusSessionState.Running ?: return
+        if (!running.strictAppLock) return
+        if (!DeepFocusAllowlist.isAllowlistEnabled(this@AppBlockerAccessibilityService)) return
+        if (DeepFocusAllowlist.isAllowedDuringDeepFocus(this@AppBlockerAccessibilityService, pkg)) return
+
+        FocusForegroundService.forfeitStrict(
+            this@AppBlockerAccessibilityService,
+            "Strict App Lock triggered: switched to a non-allowed app during Deep Focus."
+        )
+    }
+
     private fun shouldIgnorePackage(pkg: String): Boolean {
         if (pkg == packageName) return true
         if (pkg == "com.android.systemui") return true
@@ -308,6 +324,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     }
 
     override fun onDestroy() {
+        FocusSessionCoordinator.accessibilityMonitoring = false
         expirationJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()

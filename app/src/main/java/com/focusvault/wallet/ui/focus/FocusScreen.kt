@@ -1,5 +1,6 @@
 package com.focusvault.wallet.ui.focus
 
+import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -14,17 +15,23 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhonelinkLock
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Sensors
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -33,6 +40,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -42,6 +50,7 @@ import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -57,12 +66,19 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.focusvault.wallet.data.repository.InstalledAppInfo
+import com.focusvault.wallet.domain.DeepFocusAllowlist
 import com.focusvault.wallet.domain.EconomyCalculator
 import com.focusvault.wallet.service.FocusSessionState
+import com.focusvault.wallet.ui.components.AppIconBadge
 import com.focusvault.wallet.ui.theme.AmberGold
 import com.focusvault.wallet.ui.theme.CharcoalSurface
 import com.focusvault.wallet.ui.theme.CrispWhite
@@ -87,8 +103,36 @@ fun FocusScreen(
     val selectedMinutes by viewModel.selectedMinutes.collectAsStateWithLifecycle()
     val strictAppLock by viewModel.strictAppLock.collectAsStateWithLifecycle()
     val motionDetection by viewModel.motionDetection.collectAsStateWithLifecycle()
+    val allowedApps by viewModel.allowedApps.collectAsStateWithLifecycle()
+    val installedApps by viewModel.installedApps.collectAsStateWithLifecycle()
+    val blockedPackages by viewModel.blockedPackages.collectAsStateWithLifecycle()
+    val settingsLockActive by viewModel.settingsLockActive.collectAsStateWithLifecycle()
+    val accessibilityEnabled by viewModel.accessibilityEnabled.collectAsStateWithLifecycle()
 
     var showGiveUpDialog by remember { mutableStateOf(false) }
+    var showAllowedAppPicker by remember { mutableStateOf(false) }
+    var showAccessibilityWarning by remember { mutableStateOf(false) }
+    var pickerQuery by remember { mutableStateOf("") }
+    var pickerMessage by remember { mutableStateOf<String?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshAllowlistState()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun requestStartSession() {
+        if (allowedApps.isNotEmpty() && !accessibilityEnabled) {
+            showAccessibilityWarning = true
+        } else {
+            viewModel.startSession(context)
+        }
+    }
 
     Scaffold(
         containerColor = ObsidianBg
@@ -148,7 +192,7 @@ fun FocusScreen(
                         onSelectMinutes = { viewModel.selectMinutes(it) },
                         onToggleStrictAppLock = { viewModel.setStrictAppLock(it) },
                         onToggleMotionDetection = { viewModel.setMotionDetection(it) },
-                        onStartSession = { viewModel.startSession(context) }
+                        onStartSession = { requestStartSession() }
                     )
                 }
 
@@ -182,6 +226,22 @@ fun FocusScreen(
                     )
                 }
             }
+
+            Spacer(modifier = Modifier.height(20.dp))
+
+            AllowedStudyAppsCard(
+                allowedApps = allowedApps,
+                installedApps = installedApps,
+                isSessionRunning = sessionState is FocusSessionState.Running,
+                settingsLockActive = settingsLockActive,
+                accessibilityEnabled = accessibilityEnabled,
+                onOpenPicker = {
+                    pickerQuery = ""
+                    pickerMessage = null
+                    showAllowedAppPicker = true
+                },
+                onRemoveApp = { viewModel.removeAllowedApp(it) }
+            )
         }
     }
 
@@ -213,6 +273,68 @@ fun FocusScreen(
                     Text("Keep Focusing", color = EmeraldAccent)
                 }
             }
+        )
+    }
+
+    if (showAccessibilityWarning) {
+        AlertDialog(
+            onDismissRequest = { showAccessibilityWarning = false },
+            containerColor = CharcoalSurface,
+            titleContentColor = CrispWhite,
+            textContentColor = CrispWhite,
+            title = { Text("Accessibility Service Required") },
+            text = {
+                Text(
+                    text = "Study Apps are selected, but the Accessibility Service is OFF. Android cannot report which external app you open without it, so leaving FocusVault will forfeit the session. Enable Accessibility in the Vault tab to allow study apps.",
+                    color = SlateMuted
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showAccessibilityWarning = false
+                        context.startActivity(
+                            Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        )
+                    }
+                ) {
+                    Text("Enable Accessibility", color = EmeraldAccent, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showAccessibilityWarning = false
+                        viewModel.startSession(context)
+                    }
+                ) {
+                    Text("Start Anyway (Strict Lock)", color = AmberGold)
+                }
+            }
+        )
+    }
+
+    if (showAllowedAppPicker) {
+        AllowedAppPickerDialog(
+            installedApps = installedApps,
+            allowedApps = allowedApps,
+            blockedPackages = blockedPackages,
+            query = pickerQuery,
+            onQueryChange = { pickerQuery = it },
+            message = pickerMessage,
+            onMessageChange = { pickerMessage = it },
+            onPickApp = { pkg ->
+                if (pkg in blockedPackages) {
+                    pickerMessage = "Already in your Vault blocklist — remove it from Vault first."
+                } else if (viewModel.addAllowedApp(pkg)) {
+                    pickerMessage = null
+                    showAllowedAppPicker = false
+                } else {
+                    pickerMessage = "Could not add app (limit ${DeepFocusAllowlist.MAX_ALLOWED_APPS} or Settings Lock active)."
+                }
+            },
+            onDismiss = { showAllowedAppPicker = false }
         )
     }
 }
@@ -685,4 +807,232 @@ private fun ForfeitedFocusContent(
             }
         }
     }
+}
+
+@Composable
+private fun AllowedStudyAppsCard(
+    allowedApps: Set<String>,
+    installedApps: List<InstalledAppInfo>,
+    isSessionRunning: Boolean,
+    settingsLockActive: Boolean,
+    accessibilityEnabled: Boolean,
+    onOpenPicker: () -> Unit,
+    onRemoveApp: (String) -> Unit
+) {
+    val labelByPackage = remember(installedApps) { installedApps.associateBy { it.packageName } }
+    val atLimit = allowedApps.size >= DeepFocusAllowlist.MAX_ALLOWED_APPS
+    val addBlockedReason = when {
+        isSessionRunning -> "Editing is disabled while a Deep Focus session is running."
+        settingsLockActive -> "Add App is disabled while Settings Lock is active."
+        atLimit -> "Limit reached (${DeepFocusAllowlist.MAX_ALLOWED_APPS}/${DeepFocusAllowlist.MAX_ALLOWED_APPS}). Remove an app to add another."
+        else -> null
+    }
+
+    Surface(
+        color = CharcoalSurface,
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, SlateBorder),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Allowed Study Apps (${allowedApps.size}/${DeepFocusAllowlist.MAX_ALLOWED_APPS})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = CrispWhite
+                )
+                Icon(
+                    imageVector = Icons.Rounded.Lock,
+                    contentDescription = null,
+                    tint = if (allowedApps.isEmpty()) SlateMuted else EmeraldAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+            }
+
+            if (allowedApps.isEmpty()) {
+                Text(
+                    text = "No study apps selected yet. Leaving FocusVault will forfeit the session.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = SlateMuted
+                )
+            } else {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    allowedApps.sorted().forEach { pkg ->
+                        val label = labelByPackage[pkg]?.appName ?: pkg
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(ElevatedSlate)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AppIconBadge(packageName = pkg, appName = label, size = 30.dp)
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Text(
+                                text = label,
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = CrispWhite,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(
+                                onClick = { onRemoveApp(pkg) },
+                                enabled = !isSessionRunning
+                            ) {
+                                Text(
+                                    text = "Remove",
+                                    color = if (isSessionRunning) SlateMuted else CrimsonAlert
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (allowedApps.isNotEmpty() && !accessibilityEnabled) {
+                Text(
+                    text = "Accessibility Service is OFF: study app switching cannot be detected, so leaving FocusVault will forfeit the session.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmberGold
+                )
+            }
+            if (addBlockedReason != null) {
+                Text(
+                    text = addBlockedReason,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = AmberGold
+                )
+            }
+
+            OutlinedButton(
+                onClick = onOpenPicker,
+                enabled = addBlockedReason == null,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Add App")
+            }
+
+            Text(
+                text = "Home launcher is excluded from the 5-app limit so you can switch smoothly.",
+                style = MaterialTheme.typography.bodySmall,
+                color = SlateMuted
+            )
+        }
+    }
+}
+
+@Composable
+private fun AllowedAppPickerDialog(
+    installedApps: List<InstalledAppInfo>,
+    allowedApps: Set<String>,
+    blockedPackages: Set<String>,
+    query: String,
+    onQueryChange: (String) -> Unit,
+    message: String?,
+    onMessageChange: (String?) -> Unit,
+    onPickApp: (String) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val filtered = remember(installedApps, allowedApps, query) {
+        val trimmed = query.trim()
+        installedApps
+            .filter { it.packageName !in allowedApps }
+            .filter {
+                trimmed.isEmpty() ||
+                    it.appName.contains(trimmed, ignoreCase = true) ||
+                    it.packageName.contains(trimmed, ignoreCase = true)
+            }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CharcoalSurface,
+        titleContentColor = CrispWhite,
+        textContentColor = CrispWhite,
+        title = { Text("Choose Study App") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = query,
+                    onValueChange = onQueryChange,
+                    placeholder = { Text("Search installed apps...", color = SlateMuted) },
+                    leadingIcon = {
+                        Icon(Icons.Rounded.Search, contentDescription = null, tint = SlateMuted)
+                    },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (message != null) {
+                    Text(text = message, style = MaterialTheme.typography.bodySmall, color = CrimsonAlert)
+                }
+                if (filtered.isEmpty()) {
+                    Text("No available apps found.", color = SlateMuted)
+                } else {
+                    LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
+                        items(filtered, key = { it.packageName }) { info ->
+                            val inVault = info.packageName in blockedPackages
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable {
+                                        if (inVault) {
+                                            onMessageChange("Already in your Vault blocklist — remove it from Vault first.")
+                                        } else {
+                                            onPickApp(info.packageName)
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                AppIconBadge(packageName = info.packageName, appName = info.appName, size = 32.dp)
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = info.appName,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = CrispWhite,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    if (inVault) {
+                                        Text(
+                                            text = "In Vault blocklist",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = CrimsonAlert
+                                        )
+                                    }
+                                }
+                                Icon(
+                                    imageVector = if (inVault) Icons.Rounded.Close else Icons.Rounded.Add,
+                                    contentDescription = null,
+                                    tint = if (inVault) CrimsonAlert else EmeraldAccent
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Done", color = EmeraldAccent)
+            }
+        }
+    )
 }

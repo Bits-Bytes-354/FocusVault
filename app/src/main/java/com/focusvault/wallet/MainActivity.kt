@@ -35,6 +35,7 @@ import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
+import com.focusvault.wallet.domain.DeepFocusAllowlist
 import com.focusvault.wallet.service.FocusForegroundService
 import com.focusvault.wallet.service.FocusSessionCoordinator
 import com.focusvault.wallet.service.FocusSessionState
@@ -128,7 +129,9 @@ private fun FocusVaultRoot(
     fun navigateToTab(route: String) {
         if (currentRoute == FocusVaultTab.FOCUS.route && route != FocusVaultTab.FOCUS.route) {
             val running = sessionState as? FocusSessionState.Running
-            if (running != null && running.strictAppLock) {
+            if (running != null && running.strictAppLock &&
+                !DeepFocusAllowlist.isAllowlistEnabled(context)
+            ) {
                 FocusForegroundService.forfeitStrict(
                     context,
                     "Strict App Lock triggered: navigated away from the Focus screen."
