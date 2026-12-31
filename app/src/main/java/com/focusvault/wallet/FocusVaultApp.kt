@@ -14,7 +14,7 @@ class FocusVaultApp : Application() {
     private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     val database: FocusVaultDatabase by lazy { FocusVaultDatabase.getInstance(this) }
-    val walletRepository: WalletRepository by lazy { WalletRepository(database) }
+    val walletRepository: WalletRepository by lazy { WalletRepository(database, this) }
     val installedAppsRepository: InstalledAppsRepository by lazy { InstalledAppsRepository(this) }
     val feedbackManager: PaymentFeedbackManager by lazy { PaymentFeedbackManager(this) }
 

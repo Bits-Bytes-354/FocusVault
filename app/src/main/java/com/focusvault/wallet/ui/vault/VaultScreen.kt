@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AdminPanelSettings
@@ -29,6 +30,8 @@ import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -38,6 +41,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
@@ -55,6 +59,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -63,6 +68,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +81,7 @@ import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.domain.EconomyCalculator
 import com.focusvault.wallet.domain.PermissionChecker
 import com.focusvault.wallet.domain.ProtectionStatus
+import com.focusvault.wallet.domain.SettingsLockPolicy
 import com.focusvault.wallet.ui.components.AppIconBadge
 import com.focusvault.wallet.ui.theme.AmberGold
 import com.focusvault.wallet.ui.theme.CharcoalSurface
@@ -100,6 +107,8 @@ fun VaultScreen(
     val editingRateApp by viewModel.editingRateApp.collectAsStateWithLifecycle()
     val feedbackMessage by viewModel.feedbackMessage.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+    var showLockDialog by remember { mutableStateOf(false) }
+    var showEarlyUnlockDialog by remember { mutableStateOf(false) }
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -155,6 +164,15 @@ fun VaultScreen(
                         )
                     }
                 }
+            }
+
+            // Settings Lock Card
+            item {
+                SettingsLockCard(
+                    lockState = state.settingsLock,
+                    onOpenLockDialog = { showLockDialog = true },
+                    onOpenEarlyUnlockDialog = { showEarlyUnlockDialog = true }
+                )
             }
 
             // Hardcore Protection Dashboard
@@ -230,6 +248,7 @@ fun VaultScreen(
                 ) { row ->
                     VaultAppItemRow(
                         row = row,
+                        settingsLocked = state.settingsLock.isActive,
                         onToggle = { checked -> viewModel.onToggleBlock(row, checked) },
                         onEditRate = { viewModel.openRateEditor(row) }
                     )
@@ -290,10 +309,292 @@ fun VaultScreen(
     editingRateApp?.let { appEntity ->
         RateEditorDialog(
             app = appEntity,
+            settingsLocked = state.settingsLock.isActive,
             onDismiss = { viewModel.dismissRateEditor() },
             onSave = { newRate -> viewModel.saveAppRate(appEntity.packageName, newRate) }
         )
     }
+
+    // Settings Lock / Tighten Dialog
+    if (showLockDialog) {
+        SettingsLockDialog(
+            current = state.settingsLock,
+            onDismiss = { showLockDialog = false },
+            onConfirm = { lockedUntilWallMs, allowEarlyUnlock, fee ->
+                showLockDialog = false
+                viewModel.enableOrTightenLock(lockedUntilWallMs, allowEarlyUnlock, fee)
+            }
+        )
+    }
+
+    // Early Unlock Confirmation Dialog
+    if (showEarlyUnlockDialog) {
+        val fee = state.settingsLock.earlyUnlockFee
+        val canAfford = state.wallet.availableCredits >= fee
+        AlertDialog(
+            onDismissRequest = { showEarlyUnlockDialog = false },
+            containerColor = CharcoalSurface,
+            titleContentColor = CrispWhite,
+            textContentColor = CrispWhite,
+            title = { Text("Unlock Settings Early?") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Buyout fee: ${EconomyCalculator.formatCredits(fee)}",
+                        style = TabularNumericStyle.copy(fontSize = 18.sp),
+                        color = AmberGold
+                    )
+                    Text(
+                        text = "This removes the Settings Lock only. Normal per-app removal fees still apply separately if you remove an app.",
+                        color = SlateMuted
+                    )
+                    Text(
+                        text = "Your balance: ${EconomyCalculator.formatCredits(state.wallet.availableCredits)}",
+                        style = TabularNumericStyle.copy(fontSize = 14.sp),
+                        color = if (canAfford) EmeraldAccent else CrimsonAlert
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showEarlyUnlockDialog = false
+                        viewModel.unlockSettingsEarly()
+                    },
+                    enabled = canAfford,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = AmberGold,
+                        contentColor = ObsidianBg
+                    )
+                ) {
+                    Text(
+                        if (canAfford) "Pay ${EconomyCalculator.formatCredits(fee)} & Unlock"
+                        else "Insufficient Credits"
+                    )
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEarlyUnlockDialog = false }) {
+                    Text("Keep Locked", color = CrispWhite)
+                }
+            }
+        )
+    }
+}
+
+private fun formatRemainingDuration(millis: Long): String {
+    val totalMinutes = (millis / 60_000L).coerceAtLeast(0L)
+    val days = totalMinutes / (60L * 24L)
+    val hours = (totalMinutes % (60L * 24L)) / 60L
+    val minutes = totalMinutes % 60L
+    return when {
+        days > 0 -> "${days}d ${hours}h left"
+        hours > 0 -> "${hours}h ${minutes}m left"
+        else -> "${minutes.coerceAtLeast(1L)}m left"
+    }
+}
+
+@Composable
+private fun SettingsLockCard(
+    lockState: SettingsLockUiState,
+    onOpenLockDialog: () -> Unit,
+    onOpenEarlyUnlockDialog: () -> Unit
+) {
+    Surface(
+        color = CharcoalSurface,
+        shape = RoundedCornerShape(18.dp),
+        border = androidx.compose.foundation.BorderStroke(
+            1.dp,
+            if (lockState.isActive) AmberGold.copy(alpha = 0.6f) else SlateBorder
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = if (lockState.isActive) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                        contentDescription = null,
+                        tint = if (lockState.isActive) AmberGold else EmeraldAccent,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Settings Lock",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = CrispWhite
+                    )
+                }
+                Text(
+                    text = if (lockState.isActive) "Locked • ${formatRemainingDuration(lockState.remainingMillis)}" else "Unlocked",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (lockState.isActive) AmberGold else EmeraldAccent
+                )
+            }
+
+            Text(
+                text = if (lockState.isActive) {
+                    if (lockState.allowEarlyUnlock) {
+                        "Tightening-only mode active. Early unlock fee: ${EconomyCalculator.formatCredits(lockState.earlyUnlockFee)}."
+                    } else {
+                        "Tightening-only mode active. Early unlock is disabled."
+                    }
+                } else {
+                    "Prevent removing blocked apps or lowering rates for up to 10 days."
+                },
+                style = MaterialTheme.typography.bodyMedium,
+                color = SlateMuted
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Button(
+                    onClick = onOpenLockDialog,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (lockState.isActive) ElevatedSlate else EmeraldAccent,
+                        contentColor = if (lockState.isActive) CrispWhite else ObsidianBg
+                    ),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Text(if (lockState.isActive) "Tighten / Extend Lock" else "Lock Settings")
+                }
+                if (lockState.isActive && lockState.allowEarlyUnlock) {
+                    OutlinedButton(
+                        onClick = onOpenEarlyUnlockDialog,
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Text("Unlock Settings Early", color = AmberGold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsLockDialog(
+    current: SettingsLockUiState,
+    onDismiss: () -> Unit,
+    onConfirm: (lockedUntilWallMs: Long, allowEarlyUnlock: Boolean, fee: Double) -> Unit
+) {
+    val nowWall = remember { System.currentTimeMillis() }
+    val minHours = remember(current.isActive, current.remainingMillis) {
+        if (current.isActive) {
+            ((current.remainingMillis + 3_599_999L) / 3_600_000L).coerceIn(1L, SettingsLockPolicy.MAX_LOCK_DURATION_HOURS)
+        } else {
+            1L
+        }
+    }
+    var durationHours by remember { mutableFloatStateOf(maxOf(minHours.toFloat(), if (current.isActive) minHours.toFloat() else 24f)) }
+    var allowEarlyUnlock by remember { mutableStateOf(current.allowEarlyUnlock) }
+    var feeText by remember { mutableStateOf(String.format("%.2f", current.earlyUnlockFee.coerceAtLeast(SettingsLockPolicy.MIN_EARLY_UNLOCK_FEE))) }
+
+    val selectedHours = durationHours.toLong().coerceIn(minHours, SettingsLockPolicy.MAX_LOCK_DURATION_HOURS)
+    val proposedUntilWallMs = maxOf(
+        if (current.isActive) current.lockedUntilWallMs else 0L,
+        nowWall + selectedHours * 3_600_000L
+    ).coerceAtMost(nowWall + SettingsLockPolicy.MAX_LOCK_DURATION_MS)
+    val parsedFee = feeText.toDoubleOrNull()
+
+    val validationError = when {
+        allowEarlyUnlock && parsedFee == null -> "Enter a valid buyout fee."
+        allowEarlyUnlock && parsedFee!! < SettingsLockPolicy.MIN_EARLY_UNLOCK_FEE ->
+            "Minimum fee is ${EconomyCalculator.formatCredits(SettingsLockPolicy.MIN_EARLY_UNLOCK_FEE)}."
+        current.isActive && allowEarlyUnlock && parsedFee!! < current.earlyUnlockFee ->
+            "Fee cannot be lowered below ${EconomyCalculator.formatCredits(current.earlyUnlockFee)}."
+        current.isActive && !current.allowEarlyUnlock && allowEarlyUnlock ->
+            "Early unlock cannot be re-enabled once disabled."
+        else -> null
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CharcoalSurface,
+        titleContentColor = CrispWhite,
+        textContentColor = CrispWhite,
+        title = { Text(if (current.isActive) "Tighten / Extend Lock" else "Lock Settings") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(
+                    text = "Duration: ${selectedHours / 24}d ${selectedHours % 24}h (${selectedHours}h / 240h max)",
+                    style = TabularNumericStyle.copy(fontSize = 15.sp),
+                    color = AmberGold
+                )
+                Slider(
+                    value = durationHours,
+                    onValueChange = { durationHours = it },
+                    valueRange = minHours.toFloat()..SettingsLockPolicy.MAX_LOCK_DURATION_HOURS.toFloat(),
+                    colors = SliderDefaults.colors(
+                        thumbColor = AmberGold,
+                        activeTrackColor = AmberGold,
+                        inactiveTrackColor = ElevatedSlate
+                    )
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Allow paid early unlock",
+                        color = if (current.isActive && !current.allowEarlyUnlock) SlateMuted else CrispWhite
+                    )
+                    Switch(
+                        checked = allowEarlyUnlock,
+                        onCheckedChange = { allowEarlyUnlock = it },
+                        enabled = !(current.isActive && !current.allowEarlyUnlock)
+                    )
+                }
+                if (allowEarlyUnlock) {
+                    OutlinedTextField(
+                        value = feeText,
+                        onValueChange = { feeText = it },
+                        label = { Text("Early unlock buyout fee (CR)") },
+                        singleLine = true,
+                        isError = validationError != null,
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+                if (validationError != null) {
+                    Text(
+                        text = validationError,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = CrimsonAlert
+                    )
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = {
+                    val effectiveFee = if (allowEarlyUnlock) parsedFee!! else current.earlyUnlockFee
+                    onConfirm(proposedUntilWallMs, allowEarlyUnlock, effectiveFee)
+                },
+                enabled = validationError == null,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = AmberGold,
+                    contentColor = ObsidianBg
+                )
+            ) {
+                Text(if (current.isActive) "Save Tightening" else "Enable Lock")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel", color = SlateMuted)
+            }
+        }
+    )
 }
 
 @Composable
@@ -435,6 +736,7 @@ private fun ProtectionItemRow(
 @Composable
 private fun VaultAppItemRow(
     row: AppVaultRow,
+    settingsLocked: Boolean,
     onToggle: (Boolean) -> Unit,
     onEditRate: () -> Unit
 ) {
@@ -482,6 +784,7 @@ private fun VaultAppItemRow(
         Switch(
             checked = row.isBlocked,
             onCheckedChange = onToggle,
+            enabled = !(settingsLocked && row.isBlocked),
             colors = SwitchDefaults.colors(
                 checkedThumbColor = ObsidianBg,
                 checkedTrackColor = ElectricBlue
@@ -493,10 +796,12 @@ private fun VaultAppItemRow(
 @Composable
 private fun RateEditorDialog(
     app: BlockedAppEntity,
+    settingsLocked: Boolean,
     onDismiss: () -> Unit,
     onSave: (Double) -> Unit
 ) {
-    var sliderRate by remember(app.packageName) { mutableFloatStateOf(app.costPerMinute.toFloat()) }
+    val minRate = if (settingsLocked) app.costPerMinute.toFloat().coerceAtMost(10.0f) else 0.5f
+    var sliderRate by remember(app.packageName) { mutableFloatStateOf(app.costPerMinute.toFloat().coerceIn(minRate, 10.0f)) }
     val snappedRate = round(sliderRate * 2f) / 2.0
 
     AlertDialog(
@@ -514,15 +819,19 @@ private fun RateEditorDialog(
                 )
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
-                    text = "Set how many credits 1 minute of ${app.appName} costs.",
+                    text = if (settingsLocked) {
+                        "Settings Lock is active: rate can only be raised."
+                    } else {
+                        "Set how many credits 1 minute of ${app.appName} costs."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
-                    color = SlateMuted
+                    color = if (settingsLocked) AmberGold else SlateMuted
                 )
                 Spacer(modifier = Modifier.height(10.dp))
                 Slider(
                     value = sliderRate,
                     onValueChange = { sliderRate = it },
-                    valueRange = 0.5f..10.0f,
+                    valueRange = minRate..10.0f,
                     colors = SliderDefaults.colors(
                         thumbColor = ElectricBlue,
                         activeTrackColor = ElectricBlue,
