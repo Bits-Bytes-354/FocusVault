@@ -11,15 +11,88 @@ import android.media.session.PlaybackState
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.KeyEvent
 import com.focusvault.wallet.domain.PermissionChecker
 
 object MediaStopper {
     private const val PREFS_NAME = "focusvault_media_prefs"
     private const val KEY_FALLBACK_WHEN_NO_SESSION = "fallback_when_no_session"
+    private const val KEY_GUARDED_PACKAGES = "guarded_packages"
+
+    fun interface OnGuardChangedListener {
+        fun onGuardChanged(guardedPackages: Set<String>)
+    }
+
+    private val guardLock = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var guardedSnapshot: Set<String> = emptySet()
+    private var guardChangeListener: OnGuardChangedListener? = null
 
     private fun prefs(context: Context): SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun setGuardChangeListener(listener: OnGuardChangedListener?) {
+        synchronized(guardLock) {
+            guardChangeListener = listener
+        }
+    }
+
+    private fun currentGuarded(context: Context): Set<String> {
+        synchronized(guardLock) {
+            if (guardedSnapshot.isEmpty()) {
+                val stored = try {
+                    prefs(context).getStringSet(KEY_GUARDED_PACKAGES, emptySet()) ?: emptySet()
+                } catch (_: Throwable) {
+                    emptySet()
+                }
+                guardedSnapshot = stored.toSet()
+            }
+            return guardedSnapshot
+        }
+    }
+
+    private fun updateGuarded(context: Context, transform: (Set<String>) -> Set<String>) {
+        val updated = synchronized(guardLock) {
+            val base = if (guardedSnapshot.isEmpty()) {
+                val stored = try {
+                    prefs(context).getStringSet(KEY_GUARDED_PACKAGES, emptySet()) ?: emptySet()
+                } catch (_: Throwable) {
+                    emptySet()
+                }
+                stored.toSet()
+            } else {
+                guardedSnapshot
+            }
+            val next = transform(base)
+            guardedSnapshot = next
+            try {
+                prefs(context).edit().putStringSet(KEY_GUARDED_PACKAGES, next).apply()
+            } catch (_: Throwable) {
+                // Preference failure should not break in-memory guarding.
+            }
+            next
+        }
+        val listener = synchronized(guardLock) { guardChangeListener }
+        mainHandler.post { listener?.onGuardChanged(updated) }
+    }
+
+    fun guardBlockedPackage(context: Context, packageName: String) {
+        if (packageName.isBlank()) return
+        updateGuarded(context) { it + packageName }
+    }
+
+    fun releaseBlockedPackage(context: Context, packageName: String) {
+        if (packageName.isBlank()) return
+        updateGuarded(context) { it - packageName }
+    }
+
+    fun isPackageGuarded(context: Context, packageName: String): Boolean {
+        return packageName.isNotBlank() && packageName in currentGuarded(context)
+    }
+
+    fun getGuardedPackages(context: Context): Set<String> = currentGuarded(context)
 
     fun shouldFallbackWhenNoSession(context: Context): Boolean =
         prefs(context).getBoolean(KEY_FALLBACK_WHEN_NO_SESSION, false)
@@ -80,9 +153,41 @@ object MediaStopper {
  */
 class FallbackAudioController(private val context: Context) {
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val handler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var active = false
     private var focusRequest: AudioFocusRequest? = null
+    private val retryTimestamps = ArrayDeque<Long>()
+
+    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (!active) return@OnAudioFocusChangeListener
+        if (change == AudioManager.AUDIOFOCUS_LOSS ||
+            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+        ) {
+            handler.removeCallbacks(retryRunnable)
+            handler.postDelayed(retryRunnable, 150L)
+        }
+    }
+
+    private val retryRunnable = Runnable {
+        if (!active) return@Runnable
+        val now = SystemClock.elapsedRealtime()
+        while (retryTimestamps.isNotEmpty() && now - retryTimestamps.first() > 3_000L) {
+            retryTimestamps.removeFirst()
+        }
+        if (retryTimestamps.size >= 5) return@Runnable
+        retryTimestamps.addLast(now)
+        requestFocusAndPause()
+    }
 
     fun requestAndPauseAll() {
+        active = true
+        handler.removeCallbacks(retryRunnable)
+        retryTimestamps.clear()
+        requestFocusAndPause()
+    }
+
+    private fun requestFocusAndPause() {
         val am = audioManager ?: return
         try {
             val attrs = AudioAttributes.Builder()
@@ -92,15 +197,15 @@ class FallbackAudioController(private val context: Context) {
             val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                 .setAudioAttributes(attrs)
                 .setWillPauseWhenDucked(false)
-                .setOnAudioFocusChangeListener { }
+                .setOnAudioFocusChangeListener(focusChangeListener)
                 .build()
             focusRequest = request
-            @Suppress("DEPRECATION")
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 am.requestAudioFocus(request)
             } else {
+                @Suppress("DEPRECATION")
                 am.requestAudioFocus(
-                    { },
+                    focusChangeListener,
                     AudioManager.STREAM_MUSIC,
                     AudioManager.AUDIOFOCUS_GAIN
                 )
@@ -113,7 +218,7 @@ class FallbackAudioController(private val context: Context) {
 
     private fun dispatchKey(keyCode: Int) {
         val am = audioManager ?: return
-        val eventTime = android.os.SystemClock.uptimeMillis()
+        val eventTime = SystemClock.uptimeMillis()
         try {
             am.dispatchMediaKeyEvent(
                 KeyEvent(eventTime, eventTime, KeyEvent.ACTION_DOWN, keyCode, 0)
@@ -127,6 +232,9 @@ class FallbackAudioController(private val context: Context) {
     }
 
     fun release() {
+        active = false
+        handler.removeCallbacks(retryRunnable)
+        retryTimestamps.clear()
         val am = audioManager ?: return
         try {
             focusRequest?.let { request ->
@@ -134,10 +242,11 @@ class FallbackAudioController(private val context: Context) {
                     am.abandonAudioFocusRequest(request)
                 }
             }
+            @Suppress("DEPRECATION")
+            am.abandonAudioFocus(focusChangeListener)
             focusRequest = null
         } catch (_: Throwable) {
             // Ignore release failures.
         }
     }
 }
-

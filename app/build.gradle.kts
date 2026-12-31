@@ -32,6 +32,7 @@ android {
         targetSdk = 35
         versionCode = 3
         versionName = "1.1.0"
+        buildConfigField("boolean", "QA_MODE", "false")
     }
 
     signingConfigs {
@@ -57,6 +58,13 @@ android {
                 "proguard-rules.pro"
             )
         }
+        create("qa") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".qa"
+            versionNameSuffix = "-QA"
+            buildConfigField("boolean", "QA_MODE", "true")
+            matchingFallbacks += listOf("debug")
+        }
     }
 
     compileOptions {
@@ -70,6 +78,7 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
 }
 

@@ -79,6 +79,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.focusvault.wallet.BuildConfig
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.domain.EconomyCalculator
 import com.focusvault.wallet.domain.PermissionChecker
@@ -174,6 +175,13 @@ fun VaultScreen(
                             style = MaterialTheme.typography.bodyMedium,
                             color = SlateMuted
                         )
+                    }
+                    if (BuildConfig.QA_MODE) {
+                        OutlinedButton(
+                            onClick = { viewModel.grantQaTestCredits(500.0) }
+                        ) {
+                            Text("+500 CR (QA)", color = EmeraldAccent, fontWeight = FontWeight.Bold)
+                        }
                     }
                 }
             }

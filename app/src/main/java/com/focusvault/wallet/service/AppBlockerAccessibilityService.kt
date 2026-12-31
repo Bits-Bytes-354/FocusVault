@@ -49,8 +49,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
         serviceScope.launch {
             app.walletRepository.blockedAppsFlow.collect { list ->
+                val stalePackages = blockedAppsCache.keys.filter { it !in list.map { app -> app.packageName }.toSet() }
                 blockedAppsCache.clear()
                 list.forEach { blockedAppsCache[it.packageName] = it }
+                stalePackages.forEach { MediaStopper.releaseBlockedPackage(this, it) }
 
                 val activePkg = currentForegroundPackage
                 if (activePkg != null) {
@@ -79,6 +81,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val blocked = blockedAppsCache[pkg]
         if (blocked == null) {
             expirationJob?.cancel()
+            MediaStopper.releaseBlockedPackage(this, pkg)
             return
         }
 
@@ -88,9 +91,11 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private fun handleBlockedAppForeground(blocked: BlockedAppEntity) {
         val now = SystemClock.elapsedRealtime()
         if (now < blocked.unlockedUntilElapsedRealtime) {
+            MediaStopper.releaseBlockedPackage(this, blocked.packageName)
             scheduleExpirationLock(blocked.packageName, blocked.unlockedUntilElapsedRealtime)
         } else {
             expirationJob?.cancel()
+            MediaStopper.guardBlockedPackage(this, blocked.packageName)
             if (blocked.unlockedUntilElapsedRealtime > 0L) {
                 serviceScope.launch {
                     (application as FocusVaultApp).walletRepository

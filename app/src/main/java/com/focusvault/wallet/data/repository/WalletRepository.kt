@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.room.withTransaction
+import com.focusvault.wallet.BuildConfig
 import com.focusvault.wallet.data.local.FocusVaultDatabase
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.data.local.entity.SettingsLockEntity
@@ -15,6 +16,7 @@ import com.focusvault.wallet.domain.EconomyCalculator
 import com.focusvault.wallet.domain.PolicyCheckResult
 import com.focusvault.wallet.domain.SettingsLockPolicy
 import com.focusvault.wallet.domain.SettingsLockState
+import com.focusvault.wallet.service.MediaStopper
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -165,13 +167,14 @@ class WalletRepository(
     }
 
     suspend fun ensureSeeded() {
+        val initialCredits = if (BuildConfig.QA_MODE) 1000.0 else 15.0
         database.withTransaction {
             if (walletDao.getWallet() == null) {
                 walletDao.upsert(
                     WalletEntity(
                         id = 1,
-                        availableCredits = 15.0,
-                        totalEarnedCredits = 15.0,
+                        availableCredits = initialCredits,
+                        totalEarnedCredits = initialCredits,
                         totalSpentCredits = 0.0,
                         creditsPerFocusMinute = 1.0,
                         creditsPerUnlockMinute = 1.0,
@@ -206,12 +209,37 @@ class WalletRepository(
                     TransactionEntity(
                         type = TransactionType.BONUS_COUPON,
                         title = "Welcome Bonus",
-                        amount = 15.0,
+                        amount = initialCredits,
                         timestamp = System.currentTimeMillis(),
                         cardLast4 = "4092"
                     )
                 )
             }
+        }
+    }
+
+    suspend fun grantQaTestCredits(amount: Double = 500.0) {
+        if (!BuildConfig.QA_MODE) return
+        ensureSeeded()
+        val credited = EconomyCalculator.roundCredits(amount.coerceAtLeast(0.0))
+        if (credited <= 0.0) return
+        database.withTransaction {
+            val wallet = walletDao.getWallet() ?: return@withTransaction
+            walletDao.upsert(
+                wallet.copy(
+                    availableCredits = EconomyCalculator.roundCredits(wallet.availableCredits + credited),
+                    totalEarnedCredits = EconomyCalculator.roundCredits(wallet.totalEarnedCredits + credited)
+                )
+            )
+            transactionDao.insert(
+                TransactionEntity(
+                    type = TransactionType.BONUS_COUPON,
+                    title = "QA Test Credits",
+                    amount = credited,
+                    timestamp = System.currentTimeMillis(),
+                    cardLast4 = null
+                )
+            )
         }
     }
 
@@ -315,6 +343,7 @@ class WalletRepository(
                 )
             )
             blockedAppDao.deleteByPackage(packageName)
+            context?.let { MediaStopper.releaseBlockedPackage(it, packageName) }
             OperationResult.Success
         }
     }
@@ -371,7 +400,9 @@ class WalletRepository(
                     cardLast4 = cardLast4
                 )
             )
-            Result.success(newUnlockedUntil)
+            Result.success(newUnlockedUntil).also {
+                context?.let { ctx -> MediaStopper.releaseBlockedPackage(ctx, packageName) }
+            }
         }
     }
 

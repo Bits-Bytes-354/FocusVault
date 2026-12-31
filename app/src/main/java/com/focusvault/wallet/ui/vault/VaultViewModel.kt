@@ -268,4 +268,10 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
     fun clearFeedbackMessage() {
         _feedbackMessage.value = null
     }
+
+    fun grantQaTestCredits(amount: Double = 500.0) {
+        viewModelScope.launch {
+            walletRepo.grantQaTestCredits(amount)
+        }
+    }
 }
