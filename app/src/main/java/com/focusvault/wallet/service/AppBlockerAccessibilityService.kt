@@ -686,7 +686,12 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val candidateRoots = mutableListOf<AccessibilityNodeInfo>()
         val ownedWindows = try { windows } catch (_: Throwable) { null }
         try {
-            try { rootInActiveWindow }?.let { candidateRoots.add(it) }
+            val activeRoot = try {
+                rootInActiveWindow
+            } catch (_: Throwable) {
+                null
+            }
+            if (activeRoot != null) candidateRoots.add(activeRoot)
             ownedWindows?.forEach { window ->
                 try {
                     val probeRoot = window.root ?: return@forEach
@@ -696,7 +701,12 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         probeRoot.recycleSafely()
                     }
                     if (probePkg == "com.android.settings") {
-                        try { window.root }?.let { candidateRoots.add(it) }
+                        val settingsRoot = try {
+                            window.root
+                        } catch (_: Throwable) {
+                            null
+                        }
+                        if (settingsRoot != null) candidateRoots.add(settingsRoot)
                     }
                 } catch (_: Throwable) {
                     // Ignore individual window failures.
