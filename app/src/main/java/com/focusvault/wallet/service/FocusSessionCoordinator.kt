@@ -53,6 +53,13 @@ object FocusSessionCoordinator {
     @Volatile
     var graceWarningActive: Boolean = false
 
+    /** True while MainActivity is in the resumed (foreground) state. */
+    @Volatile
+    var isMainActivityResumed: Boolean = false
+
+    /** True while a Deep Focus session is actively running. */
+    fun isSessionActive(): Boolean = state.value is FocusSessionState.Running
+
     fun updateState(newState: FocusSessionState) {
         _state.value = newState
     }

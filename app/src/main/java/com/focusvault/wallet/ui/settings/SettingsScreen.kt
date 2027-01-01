@@ -4,6 +4,7 @@ import android.Manifest
 import android.os.Build
 import android.os.SystemClock
 import android.provider.Settings
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Layers
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.PauseCircle
 import androidx.compose.material.icons.rounded.Security
@@ -59,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -75,6 +78,8 @@ import com.focusvault.wallet.domain.PermissionChecker
 import com.focusvault.wallet.domain.SettingsLockPolicy
 import com.focusvault.wallet.domain.SettingsLockState
 import com.focusvault.wallet.domain.TamperProtection
+import com.focusvault.wallet.service.FocusSessionCoordinator
+import com.focusvault.wallet.service.FocusSessionState
 import com.focusvault.wallet.service.MediaStopper
 import com.focusvault.wallet.ui.theme.AmberGold
 import com.focusvault.wallet.ui.theme.CharcoalSurface
@@ -110,6 +115,7 @@ fun SettingsScreen() {
     val app = context.applicationContext as FocusVaultApp
     val settingsLockState by app.walletRepository.settingsLockFlow
         .collectAsStateWithLifecycle(initialValue = SettingsLockState())
+    val focusSessionState by FocusSessionCoordinator.state.collectAsStateWithLifecycle()
     val bootCount = remember {
         try {
             Settings.Global.getInt(context.contentResolver, Settings.Global.BOOT_COUNT, 0)
@@ -125,6 +131,7 @@ fun SettingsScreen() {
         SystemClock.elapsedRealtime(),
         bootCount
     )
+    val isHardLockActive = blockLockActive || focusSessionState is FocusSessionState.Running
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -256,32 +263,68 @@ fun SettingsScreen() {
                     SettingsRow(
                         icon = Icons.Rounded.Shield,
                         title = "Tamper Protection",
-                        subtitle = "Blocks FocusVault's own Android Settings & Admin pages while Block Lock is active.",
+                        subtitle = "Blocks disabling FocusVault permissions, Force Stop, Clear Data & Uninstall.",
                         trailing = {
-                            Switch(
-                                checked = tamperProtection,
-                                onCheckedChange = { desired ->
-                                    if (desired) {
-                                        showTamperBlockedMessage = false
-                                        showTamperConfirmation = true
-                                    } else if (blockLockActive) {
-                                        showTamperBlockedMessage = true
-                                    } else {
-                                        TamperProtection.setEnabled(context, false)
-                                        tamperProtection = false
-                                        showTamperBlockedMessage = false
-                                    }
-                                },
-                                colors = SwitchDefaults.colors(
-                                    checkedThumbColor = ObsidianBg,
-                                    checkedTrackColor = EmeraldAccent
+                            val locked = isHardLockActive && tamperProtection
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier
+                                    .alpha(if (locked) 0.55f else 1f)
+                                    .then(
+                                        if (locked) {
+                                            Modifier.clickable {
+                                                showTamperBlockedMessage = true
+                                                Toast.makeText(
+                                                    context,
+                                                    "Locked while Block Lock or Deep Focus is active.",
+                                                    Toast.LENGTH_SHORT
+                                                ).show()
+                                            }
+                                        } else {
+                                            Modifier
+                                        }
+                                    )
+                            ) {
+                                if (locked) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Lock,
+                                        contentDescription = "Locked",
+                                        tint = SlateMuted,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                }
+                                Switch(
+                                    checked = tamperProtection,
+                                    enabled = !locked,
+                                    onCheckedChange = { desired ->
+                                        if (desired) {
+                                            showTamperBlockedMessage = false
+                                            showTamperConfirmation = true
+                                        } else if (isHardLockActive) {
+                                            showTamperBlockedMessage = true
+                                            Toast.makeText(
+                                                context,
+                                                "Locked while Block Lock or Deep Focus is active.",
+                                                Toast.LENGTH_SHORT
+                                            ).show()
+                                        } else {
+                                            TamperProtection.setEnabled(context, false)
+                                            tamperProtection = false
+                                            showTamperBlockedMessage = false
+                                        }
+                                    },
+                                    colors = SwitchDefaults.colors(
+                                        checkedThumbColor = ObsidianBg,
+                                        checkedTrackColor = EmeraldAccent
+                                    )
                                 )
-                            )
+                            }
                         },
                         expandedContent = if (showTamperBlockedMessage) {
                             {
                                 Text(
-                                    text = "Block Lock is active — Tamper Protection can only be turned ON, not OFF.",
+                                    text = "Tampering/disabling isn't allowed while Block Lock or Deep Focus is active.",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = AmberGold
                                 )
@@ -386,7 +429,7 @@ fun SettingsScreen() {
             title = { Text("Enable Tamper Protection?") },
             text = {
                 Text(
-                    text = "Normal Android settings (Wi-Fi, Bluetooth, other apps) stay accessible. Only pages managing FocusVault permissions, Device Admin, Force Stop, Clear Data, or Uninstall are blocked while Block Lock or Deep Focus is active. (Safe Mode / ADB can still bypass on non-root phones.)",
+                    text = "Normal Android settings (Wi-Fi, Bluetooth, other apps) stay accessible. Only pages managing FocusVault permissions, Device Admin, Force Stop, Clear Data, or Uninstall are blocked. (Safe Mode / ADB can still bypass on non-root phones.)",
                     color = SlateMuted
                 )
             },

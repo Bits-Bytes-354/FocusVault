@@ -13,13 +13,14 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.Locale
 
 /**
- * Dark, FocusVault-styled overlay used for the floating-window paywall shield
- * and the 5-second Deep Focus grace countdown.
+ * Dark, FocusVault-styled bottom-docked overlays used for the floating-window
+ * test shield and the 5-second Deep Focus grace countdown.
  *
  * Always prefers TYPE_ACCESSIBILITY_OVERLAY obtained from the AccessibilityService
  * instance itself (never applicationContext), so it sits above OEM floating windows
@@ -48,8 +49,10 @@ class BlockerOverlayController(
         blockedPackage: String,
         appLabel: String,
         ratePerMin: Double,
-        onClose: () -> Unit,
         onUnlock: () -> Unit,
+        onStartFocus: () -> Unit,
+        onBackHome: () -> Unit,
+        onDismissOverlay: () -> Unit,
         onShown: (Boolean) -> Unit = {}
     ) {
         handler.post {
@@ -59,49 +62,108 @@ class BlockerOverlayController(
                 onShown(false)
                 return@post
             }
-            val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            root.tag = blockedPackage
-            root.background = cardBackground(ctx)
-            val pad = dp(ctx, 18)
-            root.setPadding(pad, pad, pad, pad)
+            val pad = dp(ctx, 16)
+            val screenHeight = ctx.resources.displayMetrics.heightPixels
+            val maxHeight = (screenHeight * 0.45f).toInt()
 
-            root.addView(titleView(ctx, "App Locked", 18f, Color.parseColor("#F4F7FB")))
-            root.addView(subtitleView(ctx, "$appLabel is blocked", Color.parseColor("#8B95A9")))
-            root.addView(
+            val card = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            card.tag = blockedPackage
+            card.background = cardBackground(ctx, roundedTopOnly = true)
+            card.setPadding(pad, pad, pad, pad)
+
+            val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            headerRow.addView(
+                titleView(ctx, "App Blocked", 17f, Color.parseColor("#F4F7FB")).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
+            val dismissButton = Button(ctx).apply {
+                text = "×"
+                textSize = 18f
+                isAllCaps = false
+                setTextColor(Color.parseColor("#8B95A9"))
+                background = null
+                val size = dp(ctx, 32)
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                setOnClickListener {
+                    dismiss()
+                    onDismissOverlay()
+                }
+            }
+            headerRow.addView(dismissButton)
+            card.addView(headerRow)
+
+            card.addView(
                 subtitleView(
                     ctx,
-                    "Access rate: ${String.format(Locale.US, "%.2f", ratePerMin)} CR / min",
+                    appLabel,
+                    Color.parseColor("#F4F7FB"),
+                    bold = true,
+                    sizeSp = 15f
+                )
+            )
+            card.addView(
+                subtitleView(
+                    ctx,
+                    "Blocked in floating window • ${String.format(Locale.US, "%.2f", ratePerMin)} CR/min",
                     Color.parseColor("#10B981")
                 )
             )
 
-            val actions = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(ctx, 14), 0, 0)
-            }
-            val closeButton = actionButton(ctx, "Close / Go Home", primary = false)
-            closeButton.setOnClickListener {
-                dismiss()
-                onClose()
-            }
             val unlockButton = actionButton(ctx, "Pay to Unlock", primary = true)
             unlockButton.setOnClickListener {
                 dismiss()
                 onUnlock()
             }
-            val buttonParams = LinearLayout.LayoutParams(
-                0,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                1f
-            )
-            actions.addView(closeButton, buttonParams)
-            actions.addView(
+            card.addView(
                 unlockButton,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = dp(ctx, 12) }
             )
-            root.addView(actions)
 
-            onShown(attach(root))
+            val secondaryRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                setPadding(0, dp(ctx, 8), 0, 0)
+            }
+            val focusButton = actionButton(ctx, "Start Focus Session", primary = false)
+            focusButton.setOnClickListener {
+                dismiss()
+                onStartFocus()
+            }
+            val homeButton = actionButton(ctx, "Back to Home", primary = false)
+            homeButton.setOnClickListener {
+                dismiss()
+                onBackHome()
+            }
+            val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            secondaryRow.addView(focusButton, half)
+            secondaryRow.addView(
+                homeButton,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(ctx, 8)
+                }
+            )
+            card.addView(secondaryRow)
+
+            val outer = FrameLayout(ctx).apply {
+                setPadding(pad, 0, pad, dp(ctx, 12))
+                addView(
+                    card,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+
+            card.measure(
+                View.MeasureSpec.makeMeasureSpec(ctx.resources.displayMetrics.widthPixels - pad * 2, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
+            onShown(attach(outer, fullWidth = true, fixedHeight = totalHeight))
         }
     }
 
@@ -118,58 +180,67 @@ class BlockerOverlayController(
                 onShown(false)
                 return@post
             }
+            val pad = dp(ctx, 16)
             val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            root.background = cardBackground(ctx)
-            val pad = dp(ctx, 18)
+            root.background = cardBackground(ctx, roundedTopOnly = true)
             root.setPadding(pad, pad, pad, pad)
 
             root.addView(titleView(ctx, "Unallowed App Opened", 18f, Color.parseColor("#F59E0B")))
             val body = subtitleView(
                 ctx,
-                "Return within ${seconds.coerceAtLeast(1)}s to keep your pending credits.",
+                "Forfeiting session in ${seconds.coerceAtLeast(1)}s unless you return.",
                 Color.parseColor("#F4F7FB")
             )
             root.addView(body)
 
             val actions = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(ctx, 14), 0, 0)
+                setPadding(0, dp(ctx, 12), 0, 0)
             }
-            val goBackButton = actionButton(ctx, "Go Back", primary = true)
+            val goBackButton = actionButton(ctx, "Return to Focus Session", primary = true)
             goBackButton.setOnClickListener {
                 dismiss()
                 onGoBack()
             }
-            val forfeitButton = actionButton(ctx, "End & Forfeit", primary = false)
+            val forfeitButton = actionButton(ctx, "Forfeit & Continue", primary = false, danger = true)
             forfeitButton.setOnClickListener {
                 dismiss()
                 onForfeit()
             }
-            val buttonParams = LinearLayout.LayoutParams(
-                0,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                1f
-            )
-            actions.addView(goBackButton, buttonParams)
+            val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            actions.addView(goBackButton, half)
             actions.addView(
                 forfeitButton,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    leftMargin = dp(ctx, 8)
+                }
             )
             root.addView(actions)
 
-            val attached = attach(root)
+            val outer = FrameLayout(ctx).apply {
+                setPadding(pad, 0, pad, dp(ctx, 16))
+                addView(
+                    root,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+
+            val attached = attach(outer, fullWidth = true)
             onShown(attached)
             if (attached) {
                 var remaining = seconds.coerceAtLeast(1)
                 val tick = object : Runnable {
                     override fun run() {
-                        if (overlayView !== root) return
+                        if (overlayView !== outer) return
                         remaining--
                         if (remaining <= 0) {
                             dismissInternal()
                             onForfeit()
                         } else {
-                            body.text = "Return within ${remaining}s to keep your pending credits."
+                            body.text = "Forfeiting session in ${remaining}s unless you return."
                             countdownRunnable = this
                             handler.postDelayed(this, 1000L)
                         }
@@ -187,7 +258,13 @@ class BlockerOverlayController(
 
     fun isShowing(): Boolean = overlayView != null
 
-    private fun attach(view: View): Boolean {
+    private fun attach(
+        view: View,
+        fullWidth: Boolean = false,
+        fixedHeight: Int? = null
+    ): Boolean {
+        val width = if (fullWidth) WindowManager.LayoutParams.MATCH_PARENT else WindowManager.LayoutParams.WRAP_CONTENT
+        val height = fixedHeight ?: WindowManager.LayoutParams.WRAP_CONTENT
         val service = accessibilityService
         if (service != null) {
             val serviceWm = try {
@@ -198,7 +275,10 @@ class BlockerOverlayController(
             }
             if (serviceWm != null) {
                 try {
-                    serviceWm.addView(view, layoutParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY))
+                    serviceWm.addView(
+                        view,
+                        layoutParams(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, width, height)
+                    )
                     overlayView = view
                     attachedWindowManager = serviceWm
                     return true
@@ -216,7 +296,7 @@ class BlockerOverlayController(
             null
         } ?: return false
         return try {
-            appWm.addView(view, layoutParams(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY))
+            appWm.addView(view, layoutParams(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, width, height))
             overlayView = view
             attachedWindowManager = appWm
             true
@@ -225,16 +305,16 @@ class BlockerOverlayController(
         }
     }
 
-    private fun layoutParams(type: Int): WindowManager.LayoutParams {
+    private fun layoutParams(type: Int, width: Int, height: Int): WindowManager.LayoutParams {
         return WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            width,
+            height,
             type,
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                 WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.CENTER
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
             x = 0
             y = 0
         }
@@ -258,12 +338,18 @@ class BlockerOverlayController(
         }
     }
 
-    private fun cardBackground(ctx: Context): GradientDrawable = GradientDrawable().apply {
-        shape = GradientDrawable.RECTANGLE
-        cornerRadius = dp(ctx, 16).toFloat()
-        setColor(Color.parseColor("#121722"))
-        setStroke(1, Color.parseColor("#263044"))
-    }
+    private fun cardBackground(ctx: Context, roundedTopOnly: Boolean): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            val r = dp(ctx, 16).toFloat()
+            cornerRadii = if (roundedTopOnly) {
+                floatArrayOf(r, r, r, r, 0f, 0f, 0f, 0f)
+            } else {
+                floatArrayOf(r, r, r, r, r, r, r, r)
+            }
+            setColor(Color.parseColor("#121722"))
+            setStroke(1, Color.parseColor("#263044"))
+        }
 
     private fun titleView(ctx: Context, text: String, sizeSp: Float, color: Int): TextView =
         TextView(ctx).apply {
@@ -273,31 +359,54 @@ class BlockerOverlayController(
             typeface = android.graphics.Typeface.DEFAULT_BOLD
         }
 
-    private fun subtitleView(ctx: Context, text: String, color: Int): TextView =
-        TextView(ctx).apply {
-            this.text = text
-            textSize = 13f
-            setTextColor(color)
-            val spacing = dp(ctx, 6)
-            setPadding(0, spacing, 0, 0)
-        }
+    private fun subtitleView(
+        ctx: Context,
+        text: String,
+        color: Int,
+        bold: Boolean = false,
+        sizeSp: Float = 13f
+    ): TextView = TextView(ctx).apply {
+        this.text = text
+        textSize = sizeSp
+        setTextColor(color)
+        if (bold) typeface = android.graphics.Typeface.DEFAULT_BOLD
+        val spacing = dp(ctx, 6)
+        setPadding(0, spacing, 0, 0)
+    }
 
-    private fun actionButton(ctx: Context, text: String, primary: Boolean): Button =
-        Button(ctx).apply {
-            this.text = text
-            textSize = 13f
-            isAllCaps = false
-            setTextColor(Color.parseColor(if (primary) "#0B0E14" else "#F4F7FB"))
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(ctx, 10).toFloat()
-                setColor(Color.parseColor(if (primary) "#10B981" else "#1A2130"))
-                setStroke(1, Color.parseColor("#263044"))
-            }
-            val padH = dp(ctx, 10)
-            val padV = dp(ctx, 9)
-            setPadding(padH, padV, padH, padV)
+    private fun actionButton(
+        ctx: Context,
+        text: String,
+        primary: Boolean,
+        danger: Boolean = false
+    ): Button = Button(ctx).apply {
+        this.text = text
+        textSize = 12f
+        isAllCaps = false
+        val textColor = when {
+            primary -> "#0B0E14"
+            danger -> "#EF4444"
+            else -> "#F4F7FB"
         }
+        setTextColor(Color.parseColor(textColor))
+        background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(ctx, 10).toFloat()
+            setColor(
+                Color.parseColor(
+                    when {
+                        primary -> "#10B981"
+                        danger -> "#1A2130"
+                        else -> "#1A2130"
+                    }
+                )
+            )
+            setStroke(1, Color.parseColor(if (danger) "#EF4444" else "#263044"))
+        }
+        val padH = dp(ctx, 8)
+        val padV = dp(ctx, 9)
+        setPadding(padH, padV, padH, padV)
+    }
 
     private fun dp(ctx: Context, value: Int): Int =
         (value * ctx.resources.displayMetrics.density).toInt()

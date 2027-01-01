@@ -88,6 +88,16 @@ class MainActivity : FragmentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        FocusSessionCoordinator.isMainActivityResumed = true
+    }
+
+    override fun onPause() {
+        FocusSessionCoordinator.isMainActivityResumed = false
+        super.onPause()
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)

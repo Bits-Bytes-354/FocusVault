@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Path
 import android.graphics.Rect
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -20,6 +21,7 @@ import com.focusvault.wallet.FocusVaultApp
 import com.focusvault.wallet.MainActivity
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.domain.DeepFocusAllowlist
+import com.focusvault.wallet.domain.PermissionChecker
 import com.focusvault.wallet.domain.SettingsLockPolicy
 import com.focusvault.wallet.domain.SettingsLockState
 import com.focusvault.wallet.domain.TamperProtection
@@ -39,9 +41,20 @@ private data class FloatingWindowInfo(
     val bounds: Rect
 )
 
+private enum class ForceStopAfterAction { HOME, FOCUS }
+
+private data class PendingForceStop(
+    val targetPackage: String,
+    val afterAction: ForceStopAfterAction,
+    val expiresAtMs: Long,
+    var clickedForceStop: Boolean = false,
+    var clickedConfirm: Boolean = false
+)
+
 class AppBlockerAccessibilityService : AccessibilityService() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val blockedAppsCache = ConcurrentHashMap<String, BlockedAppEntity>()
     private val overlayController = BlockerOverlayController(this)
 
@@ -67,14 +80,18 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var shieldSuppressedUntil: Long = 0L
 
     @Volatile
-    private var lastFloatingDismissMillis: Long = 0L
-
-    @Volatile
     private var lastFloatingScanMillis: Long = 0L
 
     @Volatile
     private var lastTamperBackMillis: Long = 0L
 
+    @Volatile
+    private var pendingForceStop: PendingForceStop? = null
+
+    private val restrictedSettingsSetupUntilMs =
+        SystemClock.elapsedRealtime() + 120_000L
+
+    private var forceStopTimeoutRunnable: Runnable? = null
     private var tamperTriggerCount: Int = 0
     private var overlayMode: Int = OVERLAY_NONE
     private var shieldPackage: String? = null
@@ -126,6 +143,32 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         if (event == null) return
         val pkg = event.packageName?.toString() ?: return
         val now = SystemClock.elapsedRealtime()
+
+        // Adding TYPE_ACCESSIBILITY_OVERLAY emits a window event with our own package.
+        // Ignore self-events unless MainActivity itself is resumed (user returned).
+        if (pkg == packageName) {
+            if (FocusSessionCoordinator.isMainActivityResumed) {
+                cancelGraceWarning()
+            }
+            return
+        }
+
+        // Ignore transient overlay/system/toast noise while the grace countdown is live.
+        if (graceActive) {
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
+                pkg == "com.android.systemui" ||
+                pkg in imePackages
+            ) {
+                return
+            }
+        }
+
+        // Our controlled App Info Force Stop flow takes precedence over tamper checks.
+        if (pendingForceStop != null && pkg == "com.android.settings") {
+            handlePendingForceStop()
+            return
+        }
 
         if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             FocusSessionCoordinator.lastForegroundPackage = pkg
@@ -189,7 +232,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         .clearExpiredUnlockIfNeeded(blocked.packageName, now)
                 }
             }
-            launchLockScreen(blocked.packageName)
+            if (pendingForceStop == null) {
+                launchLockScreen(blocked.packageName)
+            }
         }
     }
 
@@ -202,7 +247,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             val latest = blockedAppsCache[packageName]
             if (currentForegroundPackage == packageName &&
                 latest != null &&
-                now >= latest.unlockedUntilElapsedRealtime
+                now >= latest.unlockedUntilElapsedRealtime &&
+                pendingForceStop == null
             ) {
                 (application as FocusVaultApp).walletRepository
                     .clearExpiredUnlockIfNeeded(packageName, now)
@@ -236,15 +282,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             try {
                 floatingPkg = floating.packageName
                 MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, floating.packageName)
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastFloatingDismissMillis >= 600L) {
-                    lastFloatingDismissMillis = now
-                    attemptDismissFloatingWindow(floating)
-                }
+                floatingStillVisible = true
             } finally {
                 floating.window.recycleSafely()
             }
-            floatingStillVisible = hasBlockedFloatingWindow(blockedPackages)
         }
 
         if (floatingStillVisible && floatingPkg != null) {
@@ -254,7 +295,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
 
         val foreground = currentForegroundPackage ?: FocusSessionCoordinator.lastForegroundPackage
-        if (foreground != null) {
+        if (foreground != null && pendingForceStop == null) {
             checkTamperProtection(foreground)
         }
     }
@@ -318,15 +359,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             allWindows.forEach { window -> if (window !== result?.window) window.recycleSafely() }
         }
         return result
-    }
-
-    private fun hasBlockedFloatingWindow(blockedPackages: Set<String>): Boolean {
-        val floating = findBlockedFloatingWindow(blockedPackages) ?: return false
-        return try {
-            true
-        } finally {
-            floating.window.recycleSafely()
-        }
     }
 
     private fun attemptDismissFloatingWindow(info: FloatingWindowInfo): Boolean {
@@ -419,10 +451,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     }
 
     private fun isCloseOrDismissNode(node: AccessibilityNodeInfo, windowBounds: Rect): Boolean {
-        val text = listOf(
-            try { node.contentDescription?.toString() } catch (_: Throwable) { null },
-            try { node.text?.toString() } catch (_: Throwable) { null }
-        ).filterNotNull().joinToString(" ").lowercase()
+        val text = nodeText(node)
         if (text.contains("close") || text.contains("dismiss")) return true
         return isTopRightSmallClickable(node, windowBounds)
     }
@@ -480,7 +509,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             val gesture = GestureDescription.Builder()
                 .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
                 .build()
-            Handler(Looper.getMainLooper()).post {
+            mainHandler.post {
                 try { dispatchGesture(gesture, null, null) } catch (_: Throwable) { }
             }
         } catch (_: Throwable) {
@@ -507,15 +536,18 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             blockedPackage = packageName,
             appLabel = appLabel,
             ratePerMin = ratePerMin,
-            onClose = {
-                dismissOverlay()
-                performGlobalAction(GLOBAL_ACTION_HOME)
-            },
             onUnlock = {
                 shieldSuppressedUntil = SystemClock.elapsedRealtime() + 2500L
                 dismissOverlay()
                 launchLockScreen(packageName)
             },
+            onStartFocus = {
+                startFloatingWindowCloseFlow(packageName, ForceStopAfterAction.FOCUS)
+            },
+            onBackHome = {
+                startFloatingWindowCloseFlow(packageName, ForceStopAfterAction.HOME)
+            },
+            onDismissOverlay = { dismissOverlay() },
             onShown = { attached ->
                 if (!attached && overlayMode == OVERLAY_SHIELD) {
                     dismissOverlay()
@@ -525,13 +557,176 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun startFloatingWindowCloseFlow(
+        blockedPackage: String,
+        afterAction: ForceStopAfterAction
+    ) {
+        MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, blockedPackage)
+        val now = SystemClock.elapsedRealtime()
+        pendingForceStop = PendingForceStop(
+            targetPackage = blockedPackage,
+            afterAction = afterAction,
+            expiresAtMs = now + 3500L
+        )
+        shieldSuppressedUntil = now + 4500L
+        dismissOverlay()
+        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        val timeout = Runnable {
+            if (pendingForceStop != null) completePendingForceStop()
+        }
+        forceStopTimeoutRunnable = timeout
+        mainHandler.postDelayed(timeout, 3600L)
+
+        val appInfo = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", blockedPackage, null)
+        ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
+        try {
+            startActivity(appInfo)
+        } catch (_: Throwable) {
+            completePendingForceStop()
+        }
+    }
+
+    private fun handlePendingForceStop() {
+        val pending = pendingForceStop ?: return
+        if (SystemClock.elapsedRealtime() > pending.expiresAtMs) {
+            completePendingForceStop()
+            return
+        }
+        val root = try { rootInActiveWindow } catch (_: Throwable) { null } ?: return
+        var target: AccessibilityNodeInfo? = null
+        try {
+            if (!pending.clickedForceStop) {
+                target = findEnabledClickableNode(root, "force stop", excludeCancel = false)
+                if (target != null) {
+                    val enabled = try { target.isEnabled } catch (_: Throwable) { false }
+                    val clicked = if (enabled) {
+                        try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) { false }
+                    } else {
+                        false
+                    }
+                    if (clicked) {
+                        pending.clickedForceStop = true
+                    } else if (!enabled || nodeText(target).contains("force stop")) {
+                        // Already stopped (disabled Force Stop button) — skip confirmation.
+                        pending.clickedForceStop = true
+                        pending.clickedConfirm = true
+                    }
+                }
+            } else if (!pending.clickedConfirm) {
+                target = findEnabledClickableNode(root, "force stop", "ok", excludeCancel = true)
+                if (target != null) {
+                    val clicked = try {
+                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    } catch (_: Throwable) {
+                        false
+                    }
+                    if (clicked) pending.clickedConfirm = true
+                }
+            }
+            if (pending.clickedConfirm) {
+                completePendingForceStop()
+            }
+        } finally {
+            if (target != null && target !== root) target.recycleSafely()
+            root.recycleSafely()
+        }
+    }
+
+    private fun completePendingForceStop() {
+        val pending = pendingForceStop ?: return
+        pendingForceStop = null
+        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        forceStopTimeoutRunnable = null
+        shieldSuppressedUntil = SystemClock.elapsedRealtime() + 3000L
+        dismissOverlay()
+        when (pending.afterAction) {
+            ForceStopAfterAction.HOME -> performGlobalAction(GLOBAL_ACTION_HOME)
+            ForceStopAfterAction.FOCUS -> {
+                val intent = Intent(this, MainActivity::class.java).apply {
+                    putExtra(MainActivity.EXTRA_START_TAB, MainActivity.TAB_FOCUS)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                }
+                startActivity(intent)
+            }
+        }
+    }
+
+    private fun findEnabledClickableNode(
+        root: AccessibilityNodeInfo,
+        vararg keywords: String,
+        excludeCancel: Boolean
+    ): AccessibilityNodeInfo? {
+        val obtained = mutableListOf<AccessibilityNodeInfo>()
+        var found: AccessibilityNodeInfo? = null
+        return try {
+            val queue = ArrayDeque<AccessibilityNodeInfo>()
+            val visited = HashSet<Int>()
+            visited.add(System.identityHashCode(root))
+            queue.add(root)
+            while (queue.isNotEmpty()) {
+                val node = queue.removeFirst()
+                val text = nodeText(node)
+                val matches = keywords.any { text.contains(it) } &&
+                    (!excludeCancel || !text.contains("cancel"))
+                val clickable = try { node.isClickable } catch (_: Throwable) { false }
+                val enabled = try { node.isEnabled } catch (_: Throwable) { false }
+                if (matches && clickable) {
+                    found = node
+                    break
+                }
+                val parent = try { node.parent } catch (_: Throwable) { null }
+                if (parent != null) {
+                    obtained.add(parent)
+                    val parentText = nodeText(parent)
+                    val parentMatches = keywords.any { parentText.contains(it) } &&
+                        (!excludeCancel || !parentText.contains("cancel"))
+                    val parentClickable = try { parent.isClickable } catch (_: Throwable) { false }
+                    val parentEnabled = try { parent.isEnabled } catch (_: Throwable) { false }
+                    if (visited.add(System.identityHashCode(parent))) {
+                        if (parentMatches && parentClickable) {
+                            found = parent
+                            break
+                        }
+                    }
+                }
+                if (matches && !enabled) {
+                    // Disabled button (e.g. Force Stop greyed out) is still useful as a signal.
+                    found = node
+                    break
+                }
+                val count = try { node.childCount } catch (_: Throwable) { 0 }
+                for (i in 0 until count) {
+                    val child = try { node.getChild(i) } catch (_: Throwable) { null }
+                    if (child != null) {
+                        obtained.add(child)
+                        if (visited.add(System.identityHashCode(child))) queue.add(child)
+                    }
+                }
+            }
+            found
+        } finally {
+            obtained.forEach { node -> if (node !== found && node !== root) node.recycleSafely() }
+        }
+    }
+
     private fun enforceDeepFocusOnForeground(pkg: String) {
         val running = FocusSessionCoordinator.state.value as? FocusSessionState.Running
         if (running == null || !running.strictAppLock ||
-            !DeepFocusAllowlist.isAllowlistEnabled(this@AppBlockerAccessibilityService) ||
-            DeepFocusAllowlist.isAllowedDuringDeepFocus(this@AppBlockerAccessibilityService, pkg)
+            !DeepFocusAllowlist.isAllowlistEnabled(this@AppBlockerAccessibilityService)
         ) {
             cancelGraceWarning()
+            return
+        }
+        if (DeepFocusAllowlist.isAllowedDuringDeepFocus(this@AppBlockerAccessibilityService, pkg)) {
+            if (graceActive) {
+                if (FocusSessionCoordinator.isMainActivityResumed ||
+                    isFullscreenApplicationWindow(pkg)
+                ) {
+                    cancelGraceWarning()
+                }
+            }
             return
         }
 
@@ -566,6 +761,45 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         )
     }
 
+    private fun isFullscreenApplicationWindow(pkg: String): Boolean {
+        val allWindows = try { windows } catch (_: Throwable) { null } ?: return false
+        var matched = false
+        try {
+            val metrics = resources.displayMetrics
+            for (window in allWindows) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        window.type != AccessibilityWindowInfo.TYPE_APPLICATION
+                    ) {
+                        continue
+                    }
+                    val root = window.root ?: continue
+                    val rootPkg = try {
+                        root.packageName?.toString()
+                    } finally {
+                        root.recycleSafely()
+                    } ?: continue
+                    if (rootPkg != pkg) continue
+                    val bounds = Rect()
+                    @Suppress("DEPRECATION")
+                    window.getBoundsInScreen(bounds)
+                    if (!bounds.isEmpty() &&
+                        bounds.width() >= metrics.widthPixels * 0.92f &&
+                        bounds.height() >= metrics.heightPixels * 0.92f
+                    ) {
+                        matched = true
+                        break
+                    }
+                } catch (_: Throwable) {
+                    // Ignore individual window read failures.
+                }
+            }
+        } finally {
+            allWindows.forEach { it.recycleSafely() }
+        }
+        return matched
+    }
+
     private fun cancelGraceWarning() {
         graceOffendingPackage = null
         if (overlayMode == OVERLAY_GRACE) {
@@ -588,8 +822,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private fun checkTamperProtection(foregroundPkg: String) {
         if (foregroundPkg !in TAMPER_SETTINGS_PACKAGES) return
         if (!TamperProtection.isEnabled(this@AppBlockerAccessibilityService)) return
-        val running = FocusSessionCoordinator.state.value as? FocusSessionState.Running
-        if (!isBlockLockActive() && running?.strictAppLock != true) return
 
         val now = SystemClock.elapsedRealtime()
         if (now - lastTamperBackMillis < 1000L) return
@@ -598,7 +830,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         } catch (_: Throwable) {
             "FocusVault"
         }
-        if (!hasTamperPageText(appLabel)) return
+        val pageText = collectTamperPageText(appLabel) ?: return
+        if (!isTamperingAction(pageText, now)) return
 
         lastTamperBackMillis = now
         tamperTriggerCount++
@@ -608,22 +841,31 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         } else {
             performGlobalAction(GLOBAL_ACTION_BACK)
         }
+        val hardLock = isBlockLockActive() ||
+            FocusSessionCoordinator.state.value is FocusSessionState.Running
         Toast.makeText(
             this@AppBlockerAccessibilityService,
-            "Tamper Protection active — locked until Block Lock expires.",
+            if (hardLock) {
+                "Locked while Block Lock or Deep Focus is active."
+            } else {
+                "Turn off Tamper Protection in FocusVault Settings first."
+            },
             Toast.LENGTH_SHORT
         ).show()
     }
 
-    private fun hasTamperPageText(appLabel: String): Boolean {
-        val windows = try { windows } catch (_: Throwable) { null } ?: return false
-        var matched = false
+    /** Returns the combined lowercase window text only when this app's own label appears. */
+    private fun collectTamperPageText(appLabel: String): String? {
+        val label = appLabel.lowercase()
+        val windows = try { windows } catch (_: Throwable) { null } ?: return null
+        var combined: String? = null
         try {
             for (window in windows) {
                 val root = try { window.root } catch (_: Throwable) { null } ?: continue
                 try {
-                    if (containsTamperText(root, appLabel)) {
-                        matched = true
+                    val text = collectNodeText(root)
+                    if (text.contains(label)) {
+                        combined = listOfNotNull(combined, text).joinToString(" ")
                         break
                     }
                 } finally {
@@ -633,32 +875,23 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         } finally {
             windows.forEach { it.recycleSafely() }
         }
-        return matched
+        return combined?.lowercase()
     }
 
-    private fun containsTamperText(root: AccessibilityNodeInfo, appLabel: String): Boolean {
-        val label = appLabel.lowercase()
+    private fun collectNodeText(root: AccessibilityNodeInfo): String {
         val obtained = mutableListOf<AccessibilityNodeInfo>()
         return try {
             val queue = ArrayDeque<AccessibilityNodeInfo>()
             queue.add(root)
             val visited = HashSet<Int>()
+            val parts = mutableListOf<String>()
             var checked = 0
-            var hasAppLabel = false
-            var hasKeyword = false
             while (queue.isNotEmpty() && checked < 400) {
                 val node = queue.removeFirst()
                 if (!visited.add(System.identityHashCode(node))) continue
                 checked++
-                val text = listOf(
-                    try { node.text?.toString() } catch (_: Throwable) { null },
-                    try { node.contentDescription?.toString() } catch (_: Throwable) { null }
-                ).filterNotNull().joinToString(" ").lowercase()
-                if (text.isNotBlank()) {
-                    if (text.contains(label)) hasAppLabel = true
-                    if (TAMPER_KEYWORDS.any { text.contains(it) }) hasKeyword = true
-                    if (hasAppLabel && hasKeyword) return true
-                }
+                val text = nodeText(node)
+                if (text.isNotBlank()) parts.add(text)
                 val count = try { node.childCount } catch (_: Throwable) { 0 }
                 for (i in 0 until count) {
                     val child = try { node.getChild(i) } catch (_: Throwable) { null }
@@ -668,10 +901,47 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     }
                 }
             }
-            false
+            parts.joinToString(" ")
         } finally {
             obtained.forEach { it.recycleSafely() }
         }
+    }
+
+    /** True only for revocation / teardown of THIS app's own permissions or app data. */
+    private fun isTamperingAction(pageText: String, nowElapsedMs: Long): Boolean {
+        fun mentions(vararg keywords: String) = keywords.any { pageText.contains(it) }
+
+        val restrictedSetupWindow = nowElapsedMs < restrictedSettingsSetupUntilMs &&
+            (!PermissionChecker.isAccessibilityEnabled(this) ||
+                !PermissionChecker.hasNotificationAccess(this))
+
+        if (mentions("device admin", "activate", "deactivate")) {
+            if (!PermissionChecker.isDeviceAdminActive(this)) return false
+            return true
+        }
+        if (mentions("accessibility")) {
+            return PermissionChecker.isAccessibilityEnabled(this)
+        }
+        if (mentions("notification access", "device & app notifications")) {
+            return PermissionChecker.hasNotificationAccess(this)
+        }
+        if (mentions("display over other apps")) {
+            return Settings.canDrawOverlays(this)
+        }
+        if (mentions("battery optimization", "ignore battery")) {
+            return PermissionChecker.isBatteryOptimizationIgnored(this)
+        }
+        if (mentions("force stop", "clear storage", "clear data", "uninstall", "app info", "storage usage")) {
+            return !restrictedSetupWindow
+        }
+        return false
+    }
+
+    private fun nodeText(node: AccessibilityNodeInfo): String {
+        return listOf(
+            try { node.text?.toString() } catch (_: Throwable) { null },
+            try { node.contentDescription?.toString() } catch (_: Throwable) { null }
+        ).filterNotNull().joinToString(" ").lowercase()
     }
 
     private fun shouldIgnorePackage(pkg: String): Boolean {
@@ -697,11 +967,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     override fun onInterrupt() {
         expirationJob?.cancel()
+        cancelPendingForceStop()
         dismissOverlay()
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
         expirationJob?.cancel()
+        cancelPendingForceStop()
         dismissOverlay()
         return super.onUnbind(intent)
     }
@@ -709,9 +981,16 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     override fun onDestroy() {
         FocusSessionCoordinator.accessibilityMonitoring = false
         expirationJob?.cancel()
+        cancelPendingForceStop()
         dismissOverlay()
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun cancelPendingForceStop() {
+        pendingForceStop = null
+        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        forceStopTimeoutRunnable = null
     }
 
     private companion object {
@@ -727,21 +1006,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             "com.coloros.safecenter",
             "com.miui.securitycenter",
             "com.samsung.android.lool"
-        )
-
-        val TAMPER_KEYWORDS = listOf(
-            "force stop",
-            "clear storage",
-            "clear data",
-            "uninstall",
-            "deactivate",
-            "device admin",
-            "accessibility",
-            "notification access",
-            "display over other apps",
-            "allow restricted",
-            "app info",
-            "storage usage"
         )
     }
 }
