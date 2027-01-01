@@ -124,6 +124,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var candidateFloatingSinceMs: Long = 0L
 
     @Volatile
+    private var floatingCandidatePending: Boolean = false
+
+    @Volatile
     private var latestWalletCredits: Double = 0.0
 
     @Volatile
@@ -191,6 +194,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var forceStopPollRunnable: Runnable? = null
     private var forceStopLaunchRunnable: Runnable? = null
     private var classificationRunnable: Runnable? = null
+    private var floatingSettleRunnable: Runnable? = null
     private var shieldVerifyRunnable: Runnable? = null
     private var tamperTriggerCount: Int = 0
     private var overlayMode: Int = OVERLAY_NONE
@@ -376,6 +380,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             overlayCheckoutOpen = false
             overlayCheckoutPackage = null
             floatingOnlyPackage = null
+            floatingCandidatePending = false
+            candidateFloatingPackage = null
             launchLockScreen(packageName, bypassCooldown = true)
             return
         }
@@ -389,7 +395,35 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
             finishStrandedLockActivity(packageName)
             maybeShowShield(packageName)
+        } else if (floatingCandidatePending) {
+            scheduleFloatingSettleRetry(packageName, 1)
         }
+    }
+
+    /** Guarantees a delayed re-check even if OxygenOS emits no further window events. */
+    private fun scheduleFloatingSettleRetry(packageName: String, attempt: Int) {
+        if (attempt > 3 || pendingForceStop != null || overlayMode == OVERLAY_SHIELD) return
+        floatingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
+        val retry = Runnable {
+            floatingSettleRunnable = null
+            if (pendingForceStop != null || overlayMode == OVERLAY_SHIELD) return@Runnable
+            if (!isCurrentlyLocked(packageName)) return@Runnable
+            val floating = findBlockedFloatingWindow(setOf(packageName))
+            val found = if (floating != null) {
+                try { true } finally { floating.window.recycleSafely() }
+            } else {
+                false
+            }
+            if (found) {
+                MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
+                finishStrandedLockActivity(packageName)
+                maybeShowShield(packageName)
+            } else if (floatingCandidatePending) {
+                scheduleFloatingSettleRetry(packageName, attempt + 1)
+            }
+        }
+        floatingSettleRunnable = retry
+        mainHandler.postDelayed(retry, 400L)
     }
 
     /** Only packages that are blocked AND not currently inside a paid unlock window. */
@@ -539,6 +573,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             scheduleShieldVerify()
         } else {
             floatingOnlyPackage = null
+            if (floatingCandidatePending) {
+                val candidate = candidateFloatingPackage ?: blockedPackages.firstOrNull()
+                if (candidate != null) scheduleFloatingSettleRetry(candidate, 1)
+            }
             if (overlayMode == OVERLAY_SHIELD && !overlayCheckoutOpen && !hasTransientSystemWindow()) {
                 // Instant dismissal once service.windows has no floating/PiP window.
                 dismissOverlay()
@@ -617,8 +655,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     } finally {
                         root.recycleSafely()
                     } ?: continue
+                    // Only a *focused* launcher window means Recents/Overview.
+                    // OxygenOS often leaves the launcher isActive=true behind a freeform window.
                     if (wPkg in homePackages &&
-                        (try { window.isFocused || window.isActive } catch (_: Throwable) { false })
+                        (try { window.isFocused } catch (_: Throwable) { false })
                     ) {
                         launcherOverviewActive = true
                         break
@@ -654,18 +694,20 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     }
                     if (!isPip && !isSmallerThanScreen) continue
                     if (!isPip) {
-                        if (launcherOverviewActive) continue
-                        val activeWindow = try {
-                            window.isFocused || window.isActive
-                        } catch (_: Throwable) {
-                            false
+                        if (launcherOverviewActive && !(try { window.isFocused } catch (_: Throwable) { false })) {
+                            continue
                         }
-                        if (!activeWindow) continue
                         // Require a stable ~350ms non-PiP small window so Home/Recents
                         // shrink animations cannot be mistaken for a real floating window.
-                        if (candidateFloatingPackage != pkg || now - candidateFloatingSinceMs < 350L) {
-                            candidatePkg = pkg
+                        // Never reset the start timestamp on repeated scans, or continuous
+                        // TYPE_WINDOWS_CHANGED events would starve stability forever.
+                        if (candidateFloatingPackage != pkg) {
                             candidateFloatingSinceMs = now
+                            candidatePkg = pkg
+                            continue
+                        }
+                        if (now - candidateFloatingSinceMs < 350L) {
+                            candidatePkg = pkg
                             continue
                         }
                     }
@@ -681,8 +723,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         if (candidatePkg == null && result == null) {
             candidateFloatingPackage = null
             candidateFloatingSinceMs = 0L
+            floatingCandidatePending = false
         } else {
             candidateFloatingPackage = candidatePkg
+            floatingCandidatePending = result == null && candidatePkg != null
         }
         return result
     }
@@ -1450,9 +1494,14 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     private fun clearClassificationHandlers() {
         classificationRunnable?.let { mainHandler.removeCallbacks(it) }
+        floatingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
         shieldVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
         classificationRunnable = null
+        floatingSettleRunnable = null
         shieldVerifyRunnable = null
+        floatingCandidatePending = false
+        candidateFloatingPackage = null
+        candidateFloatingSinceMs = 0L
     }
 
     private fun clearForceStopHandlers() {
