@@ -57,6 +57,10 @@ object FocusSessionCoordinator {
     @Volatile
     var isMainActivityResumed: Boolean = false
 
+    /** True while LockActivity is intentionally shown (e.g. Pay to Unlock). */
+    @Volatile
+    var isLockActivityResumed: Boolean = false
+
     /** True while a Deep Focus session is actively running. */
     fun isSessionActive(): Boolean = state.value is FocusSessionState.Running
 

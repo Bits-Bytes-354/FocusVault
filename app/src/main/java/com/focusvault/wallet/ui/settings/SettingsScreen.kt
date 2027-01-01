@@ -401,6 +401,11 @@ fun SettingsScreen() {
                             {
                                 TroubleshootingContent(
                                     onOpenAppInfo = {
+                                        if (!status.accessibilityEnabled ||
+                                            !PermissionChecker.hasNotificationAccess(context)
+                                        ) {
+                                            TamperProtection.allowAppInfoForSetup()
+                                        }
                                         context.startActivity(PermissionChecker.appInfoSettingsIntent(context))
                                     }
                                 )
