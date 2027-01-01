@@ -19,6 +19,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import com.focusvault.wallet.FocusVaultApp
 import com.focusvault.wallet.MainActivity
+import com.focusvault.wallet.R
 import com.focusvault.wallet.data.local.entity.BlockedAppEntity
 import com.focusvault.wallet.domain.DeepFocusAllowlist
 import com.focusvault.wallet.domain.PermissionChecker
@@ -86,6 +87,15 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var lastTamperBackMillis: Long = 0L
 
     @Volatile
+    private var lastAccessibilityEnabled: Boolean = false
+
+    @Volatile
+    private var accessibilityEnabledSinceMs: Long = 0L
+
+    @Volatile
+    private var lastCleanShieldScanMs: Long = 0L
+
+    @Volatile
     private var pendingForceStop: PendingForceStop? = null
 
     private val restrictedSettingsSetupUntilMs =
@@ -102,6 +112,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val app = application as FocusVaultApp
         homePackages = app.installedAppsRepository.getHomeLauncherPackages()
         imePackages = loadImePackages()
+        lastAccessibilityEnabled = PermissionChecker.isAccessibilityEnabled(this@AppBlockerAccessibilityService)
+        accessibilityEnabledSinceMs = 0L
         FocusSessionCoordinator.accessibilityMonitoring = true
 
         serviceScope.launch {
@@ -153,19 +165,17 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Ignore transient overlay/system/toast noise while the grace countdown is live.
-        if (graceActive) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
-                event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED ||
-                pkg == "com.android.systemui" ||
-                pkg in imePackages
-            ) {
-                return
-            }
+        // Ignore transient screenshot / systemui / IME / toast windows so they cannot
+        // restart the grace countdown or dismiss an active floating-window shield.
+        if (isTransientSystemPackage(pkg)) return
+        if (graceActive && (event.eventType == AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED ||
+                event.eventType == AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED)
+        ) {
+            return
         }
 
         // Our controlled App Info Force Stop flow takes precedence over tamper checks.
-        if (pendingForceStop != null && pkg == "com.android.settings") {
+        if (pendingForceStop != null && pkg in TAMPER_SETTINGS_PACKAGES) {
             handlePendingForceStop()
             return
         }
@@ -289,9 +299,16 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
 
         if (floatingStillVisible && floatingPkg != null) {
+            lastCleanShieldScanMs = 0L
             maybeShowShield(floatingPkg)
-        } else if (overlayMode == OVERLAY_SHIELD) {
-            dismissOverlay()
+        } else if (overlayMode == OVERLAY_SHIELD && pendingForceStop == null) {
+            // Never dismiss on a single transient empty frame (e.g. screenshot capture).
+            val now = SystemClock.elapsedRealtime()
+            if (lastCleanShieldScanMs == 0L) {
+                lastCleanShieldScanMs = now
+            } else if (now - lastCleanShieldScanMs >= 500L && !hasTransientSystemWindow()) {
+                dismissOverlay()
+            }
         }
 
         val foreground = currentForegroundPackage ?: FocusSessionCoordinator.lastForegroundPackage
@@ -532,6 +549,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val ratePerMin = entity?.costPerMinute ?: 1.0
         overlayMode = OVERLAY_SHIELD
         shieldPackage = packageName
+        lastCleanShieldScanMs = 0L
         overlayController.showFloatingWindowShield(
             blockedPackage = packageName,
             appLabel = appLabel,
@@ -569,7 +587,15 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             expiresAtMs = now + 3500L
         )
         shieldSuppressedUntil = now + 4500L
-        dismissOverlay()
+        lastCleanShieldScanMs = 0L
+        val appLabel = blockedAppsCache[blockedPackage]?.appName ?: blockedPackage
+        overlayController.showClosingState(
+            appLabel = appLabel,
+            onDismissOverlay = {
+                cancelPendingForceStop()
+                dismissOverlay()
+            }
+        )
         forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
         val timeout = Runnable {
             if (pendingForceStop != null) completePendingForceStop()
@@ -594,43 +620,48 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             completePendingForceStop()
             return
         }
-        val root = try { rootInActiveWindow } catch (_: Throwable) { null } ?: return
-        var target: AccessibilityNodeInfo? = null
-        try {
-            if (!pending.clickedForceStop) {
-                target = findEnabledClickableNode(root, "force stop", excludeCancel = false)
-                if (target != null) {
-                    val enabled = try { target.isEnabled } catch (_: Throwable) { false }
-                    val clicked = if (enabled) {
-                        try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) { false }
-                    } else {
-                        false
+        // rootInActiveWindow can point to our own TYPE_ACCESSIBILITY_OVERLAY while it is
+        // visible, so search all Settings windows (App Info + confirm dialog) from
+        // service.windows instead.
+        withSettingsWindowRoots { root ->
+            var target: AccessibilityNodeInfo? = null
+            try {
+                if (!pending.clickedForceStop) {
+                    target = findEnabledClickableNode(root, "force stop", excludeCancel = false)
+                    if (target != null) {
+                        val enabled = try { target.isEnabled } catch (_: Throwable) { false }
+                        val clicked = if (enabled) {
+                            try { target.performAction(AccessibilityNodeInfo.ACTION_CLICK) } catch (_: Throwable) { false }
+                        } else {
+                            false
+                        }
+                        if (clicked) {
+                            pending.clickedForceStop = true
+                        } else if (!enabled || nodeText(target).contains("force stop")) {
+                            // Already stopped (disabled Force Stop button) — skip confirmation.
+                            pending.clickedForceStop = true
+                            pending.clickedConfirm = true
+                        }
                     }
-                    if (clicked) {
-                        pending.clickedForceStop = true
-                    } else if (!enabled || nodeText(target).contains("force stop")) {
-                        // Already stopped (disabled Force Stop button) — skip confirmation.
-                        pending.clickedForceStop = true
-                        pending.clickedConfirm = true
+                } else if (!pending.clickedConfirm) {
+                    target = findEnabledClickableNode(root, "force stop", "ok", excludeCancel = true)
+                    if (target != null) {
+                        val clicked = try {
+                            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (clicked) pending.clickedConfirm = true
                     }
                 }
-            } else if (!pending.clickedConfirm) {
-                target = findEnabledClickableNode(root, "force stop", "ok", excludeCancel = true)
-                if (target != null) {
-                    val clicked = try {
-                        target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    } catch (_: Throwable) {
-                        false
-                    }
-                    if (clicked) pending.clickedConfirm = true
+                if (pending.clickedConfirm) {
+                    completePendingForceStop()
+                    return@withSettingsWindowRoots true
                 }
+                false
+            } finally {
+                if (target != null && target !== root) target.recycleSafely()
             }
-            if (pending.clickedConfirm) {
-                completePendingForceStop()
-            }
-        } finally {
-            if (target != null && target !== root) target.recycleSafely()
-            root.recycleSafely()
         }
     }
 
@@ -824,13 +855,27 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         if (!TamperProtection.isEnabled(this@AppBlockerAccessibilityService)) return
 
         val now = SystemClock.elapsedRealtime()
+        val accessibilityNow = PermissionChecker.isAccessibilityEnabled(this@AppBlockerAccessibilityService)
+        if (accessibilityNow && !lastAccessibilityEnabled) {
+            accessibilityEnabledSinceMs = now
+        }
+        lastAccessibilityEnabled = accessibilityNow
         if (now - lastTamperBackMillis < 1000L) return
-        val appLabel = try {
+
+        val runtimeLabel = try {
             applicationInfo.loadLabel(packageManager).toString()
         } catch (_: Throwable) {
             "FocusVault"
         }
-        val pageText = collectTamperPageText(appLabel) ?: return
+        // QA uses "FocusVault QA" as the app label while Accessibility displays the
+        // service label "FocusVault App Blocker"; match the core brand and both labels.
+        val brandTokens = listOf(
+            "focusvault",
+            runtimeLabel.lowercase(),
+            getString(R.string.accessibility_service_label).lowercase(),
+            getString(R.string.device_admin_label).lowercase()
+        ).distinct()
+        val pageText = collectTamperPageText(brandTokens) ?: return
         if (!isTamperingAction(pageText, now)) return
 
         lastTamperBackMillis = now
@@ -854,20 +899,28 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         ).show()
     }
 
-    /** Returns the combined lowercase window text only when this app's own label appears. */
-    private fun collectTamperPageText(appLabel: String): String? {
-        val label = appLabel.lowercase()
+    /**
+     * Returns combined lowercase window text only when this app's own detail/toggle
+     * screen is visible in a Settings window. The "Downloaded apps" list itself is
+     * explicitly excluded so other apps remain configurable.
+     */
+    private fun collectTamperPageText(brandTokens: List<String>): String? {
         val windows = try { windows } catch (_: Throwable) { null } ?: return null
         var combined: String? = null
         try {
             for (window in windows) {
                 val root = try { window.root } catch (_: Throwable) { null } ?: continue
                 try {
-                    val text = collectNodeText(root)
-                    if (text.contains(label)) {
-                        combined = listOfNotNull(combined, text).joinToString(" ")
-                        break
-                    }
+                    val text = collectNodeText(root).lowercase()
+                    if (brandTokens.none { text.contains(it) }) continue
+                    val isDownloadedAppsList = text.contains("downloaded apps") &&
+                        !text.contains("about this function") &&
+                        !text.contains("after accessibility features") &&
+                        !text.contains("force stop") &&
+                        !text.contains("uninstall")
+                    if (isDownloadedAppsList) continue
+                    combined = listOfNotNull(combined, text).joinToString(" ")
+                    break
                 } finally {
                     root.recycleSafely()
                 }
@@ -875,7 +928,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         } finally {
             windows.forEach { it.recycleSafely() }
         }
-        return combined?.lowercase()
+        return combined
     }
 
     private fun collectNodeText(root: AccessibilityNodeInfo): String {
@@ -919,8 +972,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             if (!PermissionChecker.isDeviceAdminActive(this)) return false
             return true
         }
-        if (mentions("accessibility")) {
-            return PermissionChecker.isAccessibilityEnabled(this)
+        if (mentions("accessibility", "about this function", "after accessibility features", "shortcut")) {
+            if (!PermissionChecker.isAccessibilityEnabled(this)) return false
+            // Briefly allow setup right after the user toggles Accessibility ON.
+            return nowElapsedMs - accessibilityEnabledSinceMs >= 2500L
         }
         if (mentions("notification access", "device & app notifications")) {
             return PermissionChecker.hasNotificationAccess(this)
@@ -935,6 +990,68 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             return !restrictedSetupWindow
         }
         return false
+    }
+
+    /** Visits each Settings window root from service.windows; stops when consumer returns true. */
+    private fun withSettingsWindowRoots(consumer: (AccessibilityNodeInfo) -> Boolean) {
+        val allWindows = try { windows } catch (_: Throwable) { null } ?: return
+        try {
+            for (window in allWindows) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                        window.type != AccessibilityWindowInfo.TYPE_APPLICATION
+                    ) {
+                        continue
+                    }
+                    val probe = try { window.root } catch (_: Throwable) { null } ?: continue
+                    val pkg = try {
+                        probe.packageName?.toString()
+                    } finally {
+                        probe.recycleSafely()
+                    }
+                    if (pkg !in TAMPER_SETTINGS_PACKAGES) continue
+                    val root = try { window.root } catch (_: Throwable) { null } ?: continue
+                    try {
+                        if (consumer(root)) break
+                    } finally {
+                        root.recycleSafely()
+                    }
+                } catch (_: Throwable) {
+                    // Ignore individual window read failures.
+                }
+            }
+        } finally {
+            allWindows.forEach { it.recycleSafely() }
+        }
+    }
+
+    private fun hasTransientSystemWindow(): Boolean {
+        val allWindows = try { windows } catch (_: Throwable) { null } ?: return false
+        var found = false
+        try {
+            for (window in allWindows) {
+                val root = try { window.root } catch (_: Throwable) { null } ?: continue
+                val pkg = try {
+                    root.packageName?.toString()
+                } finally {
+                    root.recycleSafely()
+                }
+                if (pkg != null && isTransientSystemPackage(pkg)) {
+                    found = true
+                    break
+                }
+            }
+        } finally {
+            allWindows.forEach { it.recycleSafely() }
+        }
+        return found
+    }
+
+    private fun isTransientSystemPackage(pkg: String): Boolean {
+        return pkg == "com.android.systemui" ||
+            pkg in imePackages ||
+            pkg.contains("screenshot", ignoreCase = true) ||
+            pkg.contains("screenshoot", ignoreCase = true)
     }
 
     private fun nodeText(node: AccessibilityNodeInfo): String {

@@ -42,6 +42,16 @@ class BlockerOverlayController(
     @Volatile
     private var countdownRunnable: Runnable? = null
 
+    @Volatile
+    private var shieldViews: ShieldViews? = null
+
+    private data class ShieldViews(
+        val title: TextView,
+        val subtitle: TextView,
+        val actionButtons: List<Button>,
+        val dismissButton: Button
+    )
+
     private val context: Context?
         get() = accessibilityService ?: fallbackContext
 
@@ -72,10 +82,10 @@ class BlockerOverlayController(
             card.setPadding(pad, pad, pad, pad)
 
             val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            val shieldTitle = titleView(ctx, "App Blocked", 17f, Color.parseColor("#F4F7FB"))
             headerRow.addView(
-                titleView(ctx, "App Blocked", 17f, Color.parseColor("#F4F7FB")).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
+                shieldTitle,
+                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
             val dismissButton = Button(ctx).apply {
                 text = "×"
@@ -102,13 +112,12 @@ class BlockerOverlayController(
                     sizeSp = 15f
                 )
             )
-            card.addView(
-                subtitleView(
-                    ctx,
-                    "Blocked in floating window • ${String.format(Locale.US, "%.2f", ratePerMin)} CR/min",
-                    Color.parseColor("#10B981")
-                )
+            val rateView = subtitleView(
+                ctx,
+                "Blocked in floating window • ${String.format(Locale.US, "%.2f", ratePerMin)} CR/min",
+                Color.parseColor("#10B981")
             )
+            card.addView(rateView)
 
             val unlockButton = actionButton(ctx, "Pay to Unlock", primary = true)
             unlockButton.setOnClickListener {
@@ -158,12 +167,88 @@ class BlockerOverlayController(
                 )
             }
 
+            shieldViews = ShieldViews(
+                title = shieldTitle,
+                subtitle = rateView,
+                actionButtons = listOf(unlockButton, focusButton, homeButton),
+                dismissButton = dismissButton
+            )
+
             card.measure(
                 View.MeasureSpec.makeMeasureSpec(ctx.resources.displayMetrics.widthPixels - pad * 2, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
             )
             val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
             onShown(attach(outer, fullWidth = true, fixedHeight = totalHeight))
+        }
+    }
+
+    /** Keeps the bottom-half shield visible with a calm "Closing app..." state. */
+    fun showClosingState(
+        appLabel: String,
+        onDismissOverlay: () -> Unit
+    ) {
+        handler.post {
+            val views = shieldViews
+            if (overlayView != null && views != null) {
+                views.title.text = "Closing app..."
+                views.subtitle.text = "Closing ${appLabel}..."
+                views.actionButtons.forEach { it.isEnabled = false }
+                views.dismissButton.isEnabled = true
+                return@post
+            }
+            dismissInternal()
+            val ctx = context ?: return@post
+            val pad = dp(ctx, 16)
+            val maxHeight = (ctx.resources.displayMetrics.heightPixels * 0.45f).toInt()
+            val card = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            card.background = cardBackground(ctx, roundedTopOnly = true)
+            card.setPadding(pad, pad, pad, pad)
+
+            val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            val title = titleView(ctx, "Closing app...", 17f, Color.parseColor("#F4F7FB"))
+            title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            val dismissButton = Button(ctx).apply {
+                text = "×"
+                textSize = 18f
+                isAllCaps = false
+                setTextColor(Color.parseColor("#8B95A9"))
+                background = null
+                val size = dp(ctx, 32)
+                layoutParams = LinearLayout.LayoutParams(size, size)
+                setOnClickListener {
+                    dismiss()
+                    onDismissOverlay()
+                }
+            }
+            headerRow.addView(title)
+            headerRow.addView(dismissButton)
+            card.addView(headerRow)
+            val subtitle = subtitleView(ctx, "Closing ${appLabel}...", Color.parseColor("#8B95A9"))
+            card.addView(subtitle)
+            shieldViews = ShieldViews(
+                title = title,
+                subtitle = subtitle,
+                actionButtons = emptyList(),
+                dismissButton = dismissButton
+            )
+
+            val outer = FrameLayout(ctx).apply {
+                setPadding(pad, 0, pad, dp(ctx, 12))
+                addView(
+                    card,
+                    FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                )
+            }
+            card.measure(
+                View.MeasureSpec.makeMeasureSpec(ctx.resources.displayMetrics.widthPixels - pad * 2, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
+            attach(outer, fullWidth = true, fixedHeight = totalHeight)
         }
     }
 
@@ -327,6 +412,7 @@ class BlockerOverlayController(
         val wm = attachedWindowManager ?: return
         overlayView = null
         attachedWindowManager = null
+        shieldViews = null
         if (view.isAttachedToWindow) {
             try {
                 wm.removeView(view)
