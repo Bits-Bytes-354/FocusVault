@@ -1068,7 +1068,8 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
         if (mentions("force stop", "clear storage", "clear data", "uninstall", "app info", "storage usage")) {
             if (TamperProtection.isAppInfoSetupAllowed()) return false
-            if (pendingForceStop != null && pendingForceStop.targetPackage != packageName) return false
+            val forceStop = pendingForceStop
+            if (forceStop != null && forceStop.targetPackage != packageName) return false
             return true
         }
         return false
