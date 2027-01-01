@@ -42,24 +42,6 @@ class BlockerOverlayController(
     @Volatile
     private var countdownRunnable: Runnable? = null
 
-    @Volatile
-    private var floatingOverlay: View? = null
-
-    @Volatile
-    private var floatingTitle: TextView? = null
-
-    @Volatile
-    private var floatingSubtitle: TextView? = null
-
-    @Volatile
-    private var floatingRateLine: TextView? = null
-
-    @Volatile
-    private var floatingUnlockButton: Button? = null
-
-    @Volatile
-    private var floatingSecondaryRow: LinearLayout? = null
-
     private val context: Context?
         get() = accessibilityService ?: fallbackContext
 
@@ -90,11 +72,11 @@ class BlockerOverlayController(
             card.setPadding(pad, pad, pad, pad)
 
             val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            val title = titleView(ctx, "App Blocked", 17f, Color.parseColor("#F4F7FB")).apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            floatingTitle = title
-            headerRow.addView(title)
+            headerRow.addView(
+                titleView(ctx, "App Blocked", 17f, Color.parseColor("#F4F7FB")).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+            )
             val dismissButton = Button(ctx).apply {
                 text = "×"
                 textSize = 18f
@@ -111,25 +93,24 @@ class BlockerOverlayController(
             headerRow.addView(dismissButton)
             card.addView(headerRow)
 
-            val appLine = subtitleView(
-                ctx,
-                appLabel,
-                Color.parseColor("#F4F7FB"),
-                bold = true,
-                sizeSp = 15f
+            card.addView(
+                subtitleView(
+                    ctx,
+                    appLabel,
+                    Color.parseColor("#F4F7FB"),
+                    bold = true,
+                    sizeSp = 15f
+                )
             )
-            floatingSubtitle = appLine
-            card.addView(appLine)
-            val rateLine = subtitleView(
-                ctx,
-                "Blocked in floating window • ${String.format(Locale.US, "%.2f", ratePerMin)} CR/min",
-                Color.parseColor("#10B981")
+            card.addView(
+                subtitleView(
+                    ctx,
+                    "Blocked in floating window • ${String.format(Locale.US, "%.2f", ratePerMin)} CR/min",
+                    Color.parseColor("#10B981")
+                )
             )
-            floatingRateLine = rateLine
-            card.addView(rateLine)
 
             val unlockButton = actionButton(ctx, "Pay to Unlock", primary = true)
-            floatingUnlockButton = unlockButton
             unlockButton.setOnClickListener {
                 dismiss()
                 onUnlock()
@@ -146,7 +127,6 @@ class BlockerOverlayController(
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(ctx, 8), 0, 0)
             }
-            floatingSecondaryRow = secondaryRow
             val focusButton = actionButton(ctx, "Start Focus Session", primary = false)
             focusButton.setOnClickListener {
                 dismiss()
@@ -183,22 +163,7 @@ class BlockerOverlayController(
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
             )
             val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
-            val attached = attach(outer, fullWidth = true, fixedHeight = totalHeight)
-            if (attached) floatingOverlay = outer else clearFloatingRefs()
-            onShown(attached)
-        }
-    }
-
-    /** Switches the already-attached floating shield to a non-interactive "Closing" state. */
-    fun showFloatingClosingState(appLabel: String) {
-        handler.post {
-            val view = overlayView
-            if (view == null || view !== floatingOverlay) return@post
-            floatingTitle?.text = "Closing $appLabel..."
-            floatingSubtitle?.text = "Stopping floating window safely..."
-            floatingRateLine?.visibility = View.GONE
-            floatingUnlockButton?.visibility = View.GONE
-            floatingSecondaryRow?.visibility = View.GONE
+            onShown(attach(outer, fullWidth = true, fixedHeight = totalHeight))
         }
     }
 
@@ -358,7 +323,6 @@ class BlockerOverlayController(
     private fun dismissInternal() {
         countdownRunnable?.let { handler.removeCallbacks(it) }
         countdownRunnable = null
-        clearFloatingRefs()
         val view = overlayView ?: return
         val wm = attachedWindowManager ?: return
         overlayView = null
@@ -372,15 +336,6 @@ class BlockerOverlayController(
                 // Never crash the accessibility service on overlay cleanup.
             }
         }
-    }
-
-    private fun clearFloatingRefs() {
-        floatingOverlay = null
-        floatingTitle = null
-        floatingSubtitle = null
-        floatingRateLine = null
-        floatingUnlockButton = null
-        floatingSecondaryRow = null
     }
 
     private fun cardBackground(ctx: Context, roundedTopOnly: Boolean): GradientDrawable =

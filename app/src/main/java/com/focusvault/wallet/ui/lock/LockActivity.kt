@@ -127,7 +127,6 @@ class LockActivity : FragmentActivity() {
 
     override fun onResume() {
         super.onResume()
-        com.focusvault.wallet.service.FocusSessionCoordinator.isLockActivityResumed = true
         val targetedHandled = intent?.getBooleanExtra(EXTRA_TARGETED_MEDIA_HANDLED, false) == true
         val shouldFallback = !PermissionChecker.hasNotificationAccess(this) ||
             (!targetedHandled && MediaStopper.shouldFallbackWhenNoSession(this))
@@ -141,13 +140,11 @@ class LockActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        com.focusvault.wallet.service.FocusSessionCoordinator.isLockActivityResumed = false
         releaseFallbackAudio()
         super.onStop()
     }
 
     override fun onDestroy() {
-        com.focusvault.wallet.service.FocusSessionCoordinator.isLockActivityResumed = false
         releaseFallbackAudio()
         super.onDestroy()
     }
