@@ -1,6 +1,9 @@
 package com.focusvault.wallet.ui.lock
 
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -28,6 +31,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Payment
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -71,12 +75,27 @@ import com.focusvault.wallet.ui.theme.ObsidianBg
 import com.focusvault.wallet.ui.theme.SlateBorder
 import com.focusvault.wallet.ui.theme.SlateMuted
 import com.focusvault.wallet.ui.theme.TabularNumericStyle
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class LockActivity : FragmentActivity() {
 
     private val targetPackageState = mutableStateOf("")
+    private val openCheckoutState = mutableStateOf(false)
     private var fallbackAudioController: FallbackAudioController? = null
+
+    private val serviceCommands = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_FINISH_PAYWALL -> {
+                    val target = intent.getStringExtra(EXTRA_PACKAGE_NAME)
+                    if (target.isNullOrBlank() || target == targetPackageState.value) {
+                        finish()
+                    }
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -85,17 +104,52 @@ class LockActivity : FragmentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         targetPackageState.value = intent?.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
+        openCheckoutState.value = intent?.getBooleanExtra(EXTRA_OPEN_CHECKOUT_IMMEDIATELY, false) == true
 
         setContent {
             FocusVaultTheme {
                 LockScreenContent(
                     packageName = targetPackageState.value,
+                    openCheckoutImmediately = openCheckoutState.value,
                     onGoHome = { goToDeviceHome() },
                     onStartFocus = { openFocusTab() },
-                    onUnlocked = { finish() }
+                    onCheckoutClosed = { notifyCheckoutClosed() },
+                    onUnlocked = {
+                        notifyCheckoutClosed()
+                        finish()
+                    }
                 )
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(
+                serviceCommands,
+                IntentFilter(ACTION_FINISH_PAYWALL),
+                Context.RECEIVER_NOT_EXPORTED
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(serviceCommands, IntentFilter(ACTION_FINISH_PAYWALL))
+        }
+        val targetedHandled = intent?.getBooleanExtra(EXTRA_TARGETED_MEDIA_HANDLED, false) == true
+        val shouldFallback = !PermissionChecker.hasNotificationAccess(this) ||
+            (!targetedHandled && MediaStopper.shouldFallbackWhenNoSession(this))
+        if (shouldFallback) {
+            releaseFallbackAudio()
+            FallbackAudioController(this).also {
+                fallbackAudioController = it
+                it.requestAndPauseAll()
+            }
+        }
+    }
+
+    override fun onPause() {
+        try { unregisterReceiver(serviceCommands) } catch (_: Throwable) { }
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -104,6 +158,9 @@ class LockActivity : FragmentActivity() {
         val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
         if (pkg.isNotBlank()) {
             targetPackageState.value = pkg
+        }
+        if (intent.getBooleanExtra(EXTRA_OPEN_CHECKOUT_IMMEDIATELY, false)) {
+            openCheckoutState.value = true
         }
     }
 
@@ -125,28 +182,20 @@ class LockActivity : FragmentActivity() {
         finish()
     }
 
-    override fun onResume() {
-        super.onResume()
-        val targetedHandled = intent?.getBooleanExtra(EXTRA_TARGETED_MEDIA_HANDLED, false) == true
-        val shouldFallback = !PermissionChecker.hasNotificationAccess(this) ||
-            (!targetedHandled && MediaStopper.shouldFallbackWhenNoSession(this))
-        if (shouldFallback) {
-            releaseFallbackAudio()
-            FallbackAudioController(this).also {
-                fallbackAudioController = it
-                it.requestAndPauseAll()
-            }
-        }
-    }
-
     override fun onStop() {
         releaseFallbackAudio()
         super.onStop()
     }
 
     override fun onDestroy() {
+        notifyCheckoutClosed()
         releaseFallbackAudio()
         super.onDestroy()
+    }
+
+    private fun notifyCheckoutClosed() {
+        val broadcast = Intent(ACTION_CHECKOUT_CLOSED).setPackage(packageName)
+        try { sendBroadcast(broadcast) } catch (_: Throwable) { }
     }
 
     private fun releaseFallbackAudio() {
@@ -157,42 +206,61 @@ class LockActivity : FragmentActivity() {
     companion object {
         const val EXTRA_PACKAGE_NAME = "extra_locked_package_name"
         const val EXTRA_TARGETED_MEDIA_HANDLED = "extra_targeted_media_handled"
+        const val EXTRA_OPEN_CHECKOUT_IMMEDIATELY = "extra_open_checkout_immediately"
+
+        const val ACTION_FINISH_PAYWALL = "com.focusvault.wallet.action.FINISH_PAYWALL"
+        const val ACTION_CHECKOUT_CLOSED = "com.focusvault.wallet.action.CHECKOUT_CLOSED"
     }
 }
 
 @Composable
 private fun LockScreenContent(
     packageName: String,
+    openCheckoutImmediately: Boolean,
     onGoHome: () -> Unit,
     onStartFocus: () -> Unit,
+    onCheckoutClosed: () -> Unit,
     onUnlocked: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val app = context.applicationContext as FocusVaultApp
     val scope = rememberCoroutineScope()
 
-    val wallet by app.walletRepository.walletFlow.collectAsStateWithLifecycle(initialValue = WalletEntity())
+    val wallet by produceState<WalletEntity?>(initialValue = null) {
+        value = app.walletRepository.walletFlow.first()
+    }
     val cards by app.walletRepository.cardsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
     val blockedAppFromDb by app.walletRepository.observeBlockedApp(packageName)
         .collectAsStateWithLifecycle(initialValue = null)
 
-    val fallbackLabel by produceState(initialValue = packageName, key1 = packageName) {
+    val fallbackLabel by produceState<String?>(initialValue = null, key1 = packageName) {
         if (packageName.isNotBlank()) {
             value = app.installedAppsRepository.getAppLabel(packageName)
         }
     }
 
-    val effectiveTarget = blockedAppFromDb ?: BlockedAppEntity(
-        packageName = packageName,
-        appName = fallbackLabel,
-        costPerMinute = wallet.creditsPerUnlockMinute
-    )
-
-    var showCheckoutSheet by remember { mutableStateOf(false) }
+    var showCheckoutSheet by remember { mutableStateOf(openCheckoutImmediately) }
+    LaunchedEffect(openCheckoutImmediately) {
+        if (openCheckoutImmediately) showCheckoutSheet = true
+    }
 
     BackHandler(enabled = true) {
         onGoHome()
     }
+
+    if (wallet == null || (blockedAppFromDb == null && fallbackLabel == null)) {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(color = EmeraldAccent)
+        }
+        return
+    }
+
+    val loadedWallet = wallet!!
+    val effectiveTarget = blockedAppFromDb ?: BlockedAppEntity(
+        packageName = packageName,
+        appName = fallbackLabel ?: packageName,
+        costPerMinute = loadedWallet.creditsPerUnlockMinute
+    )
 
     Box(
         modifier = Modifier
@@ -227,7 +295,7 @@ private fun LockScreenContent(
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
-                        text = EconomyCalculator.formatCredits(wallet.availableCredits),
+                        text = EconomyCalculator.formatCredits(loadedWallet.availableCredits),
                         style = TabularNumericStyle.copy(fontSize = 15.sp),
                         color = EmeraldAccent
                     )
@@ -359,14 +427,17 @@ private fun LockScreenContent(
     if (showCheckoutSheet) {
         GooglePayCheckoutSheet(
             targetApp = effectiveTarget,
-            availableCredits = wallet.availableCredits,
+            availableCredits = loadedWallet.availableCredits,
             cards = cards,
             onSelectCard = { cardId ->
                 scope.launch {
                     app.walletRepository.selectCard(cardId)
                 }
             },
-            onDismiss = { showCheckoutSheet = false },
+            onDismiss = {
+                showCheckoutSheet = false
+                onCheckoutClosed()
+            },
             onUnlocked = {
                 showCheckoutSheet = false
                 onUnlocked()

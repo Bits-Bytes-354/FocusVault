@@ -1,10 +1,10 @@
 package com.focusvault.wallet.service
 
 import android.accessibilityservice.AccessibilityService
-import android.accessibilityservice.GestureDescription
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.graphics.Path
+import android.content.IntentFilter
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Build
@@ -48,6 +48,8 @@ private data class PendingForceStop(
     val targetPackage: String,
     val afterAction: ForceStopAfterAction,
     val expiresAtMs: Long,
+    var ignoreHomeUntilMs: Long = 0L,
+    var launchedAppInfo: Boolean = false,
     var clickedForceStop: Boolean = false,
     var clickedConfirm: Boolean = false
 )
@@ -98,10 +100,42 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     @Volatile
     private var pendingForceStop: PendingForceStop? = null
 
+    @Volatile
+    private var checkoutInProgress: Boolean = false
+
+    @Volatile
+    private var lockActivityOpenForPackage: String? = null
+
+    @Volatile
+    private var floatingOnlyPackage: String? = null
+
+    @Volatile
+    private var lastLockLaunchPackage: String? = null
+
+    @Volatile
+    private var lastLockLaunchMillis: Long = 0L
+
+    @Volatile
+    private var forceStopCooldownPackage: String? = null
+
+    @Volatile
+    private var forceStopCooldownUntilMs: Long = 0L
+
     private val restrictedSettingsSetupUntilMs =
         SystemClock.elapsedRealtime() + 120_000L
 
+    private val checkoutClosedReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == LockActivity.ACTION_CHECKOUT_CLOSED) {
+                checkoutInProgress = false
+                shieldSuppressedUntil = 0L
+            }
+        }
+    }
+
     private var forceStopTimeoutRunnable: Runnable? = null
+    private var forceStopPollRunnable: Runnable? = null
+    private var forceStopLaunchRunnable: Runnable? = null
     private var tamperTriggerCount: Int = 0
     private var overlayMode: Int = OVERLAY_NONE
     private var shieldPackage: String? = null
@@ -115,6 +149,20 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         lastAccessibilityEnabled = PermissionChecker.isAccessibilityEnabled(this@AppBlockerAccessibilityService)
         accessibilityEnabledSinceMs = 0L
         FocusSessionCoordinator.accessibilityMonitoring = true
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(
+                    checkoutClosedReceiver,
+                    IntentFilter(LockActivity.ACTION_CHECKOUT_CLOSED),
+                    Context.RECEIVER_NOT_EXPORTED
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                registerReceiver(checkoutClosedReceiver, IntentFilter(LockActivity.ACTION_CHECKOUT_CLOSED))
+            }
+        } catch (_: Throwable) {
+            // Ignore duplicate registration.
+        }
 
         serviceScope.launch {
             app.walletRepository.blockedAppsFlow.collect { list ->
@@ -174,9 +222,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             return
         }
 
-        // Our controlled App Info Force Stop flow takes precedence over tamper checks.
-        if (pendingForceStop != null && pkg in TAMPER_SETTINGS_PACKAGES) {
-            handlePendingForceStop()
+        // Our Home-first App Info Force Stop flow owns all events until it completes.
+        val stopping = pendingForceStop
+        if (stopping != null) {
+            if (pkg in homePackages && now < stopping.ignoreHomeUntilMs) return
+            if (pkg in TAMPER_SETTINGS_PACKAGES) {
+                handlePendingForceStop()
+            }
             return
         }
 
@@ -242,7 +294,21 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         .clearExpiredUnlockIfNeeded(blocked.packageName, now)
                 }
             }
-            if (pendingForceStop == null) {
+            val floatingWindow = findBlockedFloatingWindow(setOf(blocked.packageName))
+            val hasFloatingWindow = if (floatingWindow != null) {
+                try { true } finally { floatingWindow.window.recycleSafely() }
+            } else {
+                false
+            }
+            val floatingOnly = blocked.packageName == floatingOnlyPackage ||
+                (hasFloatingWindow && !isFullscreenApplicationWindow(blocked.packageName))
+            if (floatingOnly) {
+                // Single blocker surface: only the floating overlay, no LockActivity behind it.
+                MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, blocked.packageName)
+                finishStrandedLockActivity(blocked.packageName)
+                maybeShowShield(blocked.packageName)
+            } else {
+                floatingOnlyPackage = null
                 launchLockScreen(blocked.packageName)
             }
         }
@@ -267,18 +333,47 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun launchLockScreen(packageName: String) {
+    private fun launchLockScreen(
+        packageName: String,
+        openCheckoutImmediately: Boolean = false
+    ) {
+        val now = SystemClock.elapsedRealtime()
+        if (!openCheckoutImmediately &&
+            packageName == lastLockLaunchPackage &&
+            now - lastLockLaunchMillis < 1200L
+        ) {
+            return
+        }
+        lastLockLaunchPackage = packageName
+        lastLockLaunchMillis = now
+        lockActivityOpenForPackage = packageName
         val targetedHandled = MediaStopper.stopTargetedMedia(this, packageName)
-        dismissFloatingWindowIfNeeded(packageName)
         val intent = Intent(this, LockActivity::class.java).apply {
             putExtra(LockActivity.EXTRA_PACKAGE_NAME, packageName)
             putExtra(LockActivity.EXTRA_TARGETED_MEDIA_HANDLED, targetedHandled)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(LockActivity.EXTRA_OPEN_CHECKOUT_IMMEDIATELY, openCheckoutImmediately)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        startActivity(intent)
+        try {
+            startActivity(intent)
+        } catch (_: Throwable) {
+            checkoutInProgress = false
+            lockActivityOpenForPackage = null
+        }
+    }
+
+    private fun finishStrandedLockActivity(expectedPackage: String? = null) {
+        val openPkg = lockActivityOpenForPackage ?: return
+        if (expectedPackage != null && expectedPackage != openPkg) return
+        lockActivityOpenForPackage = null
+        val intent = Intent(LockActivity.ACTION_FINISH_PAYWALL)
+            .setPackage(packageName)
+            .putExtra(LockActivity.EXTRA_PACKAGE_NAME, openPkg)
+        try { sendBroadcast(intent) } catch (_: Throwable) { }
     }
 
     private fun handleWindowScan() {
+        if (checkoutInProgress || pendingForceStop != null) return
         val blockedPackages = blockedAppsCache.keys.toSet()
         val floating = if (blockedPackages.isEmpty()) {
             null
@@ -301,13 +396,22 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         if (floatingStillVisible && floatingPkg != null) {
             lastCleanShieldScanMs = 0L
             maybeShowShield(floatingPkg)
-        } else if (overlayMode == OVERLAY_SHIELD && pendingForceStop == null) {
-            // Never dismiss on a single transient empty frame (e.g. screenshot capture).
-            val now = SystemClock.elapsedRealtime()
-            if (lastCleanShieldScanMs == 0L) {
-                lastCleanShieldScanMs = now
-            } else if (now - lastCleanShieldScanMs >= 500L && !hasTransientSystemWindow()) {
-                dismissOverlay()
+        } else {
+            floatingOnlyPackage = null
+            if (overlayMode == OVERLAY_SHIELD) {
+                // Never dismiss on a single transient empty frame (e.g. screenshot capture).
+                val now = SystemClock.elapsedRealtime()
+                if (lastCleanShieldScanMs == 0L) {
+                    lastCleanShieldScanMs = now
+                } else if (now - lastCleanShieldScanMs >= 500L && !hasTransientSystemWindow()) {
+                    dismissOverlay()
+                }
+            }
+            val openPaywallPkg = lockActivityOpenForPackage
+            if (openPaywallPkg != null && openPaywallPkg !in blockedPackages) {
+                finishStrandedLockActivity(openPaywallPkg)
+            } else if (openPaywallPkg != null && !isFullscreenApplicationWindow(openPaywallPkg)) {
+                finishStrandedLockActivity(openPaywallPkg)
             }
         }
 
@@ -317,20 +421,13 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dismissFloatingWindowIfNeeded(packageName: String) {
-        val windowInfo = findBlockedFloatingWindow(setOf(packageName)) ?: return
-        try {
-            MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
-            attemptDismissFloatingWindow(windowInfo)
-        } finally {
-            windowInfo.window.recycleSafely()
-        }
-    }
-
     /**
      * Detects PiP or ANY smaller-than-screen application window (OnePlus Flexible Window,
      * Samsung Pop-up View, Xiaomi Floating Window) owned by a blocked package.
      * Caller owns [FloatingWindowInfo.window] and must recycle it in finally.
+     *
+     * No automated clicks, gestures, or interaction with the blocked app's window:
+     * ghost clicks shrank / expanded floating windows on OnePlus.
      */
     private fun findBlockedFloatingWindow(blockedPackages: Set<String>): FloatingWindowInfo? {
         if (blockedPackages.isEmpty()) return null
@@ -378,167 +475,18 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun attemptDismissFloatingWindow(info: FloatingWindowInfo): Boolean {
-        val root = try { info.window.root } catch (_: Throwable) { null } ?: return false
-        var closeNode: AccessibilityNodeInfo? = null
-        var handled = false
-        try {
-            closeNode = findCloseOrDismissNode(root, info.bounds)
-            if (closeNode != null) {
-                handled = try {
-                    closeNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                } catch (_: Throwable) {
-                    false
-                }
-                if (!handled) {
-                    var parent = try { closeNode.parent } catch (_: Throwable) { null }
-                    while (parent != null) {
-                        try {
-                            if (parent.isClickable &&
-                                parent.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                            ) {
-                                handled = true
-                                break
-                            }
-                        } catch (_: Throwable) {
-                            // Continue up the hierarchy.
-                        }
-                        val next = try { parent.parent } catch (_: Throwable) { null }
-                        parent.recycleSafely()
-                        parent = next
-                    }
-                }
-            }
-            if (!handled) {
-                swipeOffNearestEdge(info.window, info.bounds)
-            }
-            return handled
-        } finally {
-            root.recycleSafely()
-            if (closeNode != null && closeNode !== root) closeNode.recycleSafely()
-        }
-    }
-
-    private fun findCloseOrDismissNode(
-        root: AccessibilityNodeInfo,
-        windowBounds: Rect
-    ): AccessibilityNodeInfo? {
-        val obtained = mutableListOf<AccessibilityNodeInfo>()
-        var found: AccessibilityNodeInfo? = null
-        return try {
-            val queue = ArrayDeque<AccessibilityNodeInfo>()
-            val visited = HashSet<Int>()
-            visited.add(System.identityHashCode(root))
-            queue.add(root)
-
-            while (queue.isNotEmpty()) {
-                val node = queue.removeFirst()
-                if (isCloseOrDismissNode(node, windowBounds) && node.isClickable) {
-                    found = node
-                    break
-                }
-                val parent = try { node.parent } catch (_: Throwable) { null }
-                if (parent != null) {
-                    obtained.add(parent)
-                    if (visited.add(System.identityHashCode(parent)) &&
-                        isCloseOrDismissNode(parent, windowBounds) &&
-                        parent.isClickable
-                    ) {
-                        found = parent
-                        break
-                    }
-                }
-                val count = try { node.childCount } catch (_: Throwable) { 0 }
-                for (i in 0 until count) {
-                    val child = try { node.getChild(i) } catch (_: Throwable) { null }
-                    if (child != null) {
-                        obtained.add(child)
-                        if (visited.add(System.identityHashCode(child))) {
-                            queue.add(child)
-                        }
-                    }
-                }
-            }
-            found
-        } finally {
-            obtained.forEach { node ->
-                if (node !== found && node !== root) node.recycleSafely()
-            }
-        }
-    }
-
-    private fun isCloseOrDismissNode(node: AccessibilityNodeInfo, windowBounds: Rect): Boolean {
-        val text = nodeText(node)
-        if (text.contains("close") || text.contains("dismiss")) return true
-        return isTopRightSmallClickable(node, windowBounds)
-    }
-
-    /** Catches unlabeled OEM "×" buttons anchored in the top-right corner. */
-    private fun isTopRightSmallClickable(node: AccessibilityNodeInfo, windowBounds: Rect): Boolean {
-        if (windowBounds.isEmpty) return false
-        val isClickable = try { node.isClickable } catch (_: Throwable) { false }
-        if (!isClickable) return false
-        val bounds = Rect()
-        try {
-            @Suppress("DEPRECATION")
-            node.getBoundsInScreen(bounds)
-        } catch (_: Throwable) {
-            return false
-        }
-        if (bounds.isEmpty) return false
-        val maxButton = (72f * resources.displayMetrics.density).toInt().coerceAtLeast(48)
-        if (bounds.width() > maxButton || bounds.height() > maxButton) return false
-        return bounds.centerX() >= windowBounds.centerX() &&
-            bounds.centerY() <= windowBounds.centerY() &&
-            bounds.right >= windowBounds.right - maxButton &&
-            bounds.top <= windowBounds.top + maxButton
-    }
-
-    private fun swipeOffNearestEdge(window: AccessibilityWindowInfo, bounds: Rect) {
-        try {
-            if (bounds.isEmpty) return
-            val metrics = resources.displayMetrics
-            val leftDist = bounds.left
-            val rightDist = metrics.widthPixels - bounds.right
-            val topDist = bounds.top
-            val bottomDist = metrics.heightPixels - bounds.bottom
-            val path = Path()
-            val cy = bounds.centerY().toFloat()
-            val cx = bounds.centerX().toFloat()
-            when (minOf(leftDist, rightDist, topDist, bottomDist)) {
-                leftDist -> {
-                    path.moveTo((bounds.left + 16).toFloat(), cy)
-                    path.lineTo(-60f, cy)
-                }
-                rightDist -> {
-                    path.moveTo((bounds.right - 16).toFloat(), cy)
-                    path.lineTo((metrics.widthPixels + 60).toFloat(), cy)
-                }
-                topDist -> {
-                    path.moveTo(cx, (bounds.top + 16).toFloat())
-                    path.lineTo(cx, -60f)
-                }
-                else -> {
-                    path.moveTo(cx, (bounds.bottom - 16).toFloat())
-                    path.lineTo(cx, (metrics.heightPixels + 60).toFloat())
-                }
-            }
-            val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
-                .build()
-            mainHandler.post {
-                try { dispatchGesture(gesture, null, null) } catch (_: Throwable) { }
-            }
-        } catch (_: Throwable) {
-            // Ignore gesture failures.
-        }
-    }
-
     private fun maybeShowShield(packageName: String) {
         if (overlayMode == OVERLAY_GRACE) return
+        if (checkoutInProgress) return
         if (SystemClock.elapsedRealtime() < shieldSuppressedUntil) return
+        if (packageName == forceStopCooldownPackage &&
+            SystemClock.elapsedRealtime() < forceStopCooldownUntilMs
+        ) {
+            return
+        }
         if (overlayMode == OVERLAY_SHIELD && shieldPackage == packageName) return
         dismissOverlay()
+        finishStrandedLockActivity(packageName)
 
         val entity = blockedAppsCache[packageName]
         val appLabel = entity?.appName ?: try {
@@ -549,15 +497,19 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val ratePerMin = entity?.costPerMinute ?: 1.0
         overlayMode = OVERLAY_SHIELD
         shieldPackage = packageName
+        floatingOnlyPackage = packageName
         lastCleanShieldScanMs = 0L
         overlayController.showFloatingWindowShield(
             blockedPackage = packageName,
             appLabel = appLabel,
             ratePerMin = ratePerMin,
             onUnlock = {
-                shieldSuppressedUntil = SystemClock.elapsedRealtime() + 2500L
+                // 1-Tap Checkout: hide overlay immediately and open checkout sheet directly.
+                checkoutInProgress = true
+                shieldSuppressedUntil = SystemClock.elapsedRealtime() + 8000L
+                floatingOnlyPackage = null
                 dismissOverlay()
-                launchLockScreen(packageName)
+                launchLockScreen(packageName, openCheckoutImmediately = true)
             },
             onStartFocus = {
                 startFloatingWindowCloseFlow(packageName, ForceStopAfterAction.FOCUS)
@@ -565,7 +517,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             onBackHome = {
                 startFloatingWindowCloseFlow(packageName, ForceStopAfterAction.HOME)
             },
-            onDismissOverlay = { dismissOverlay() },
+            onDismissOverlay = {
+                floatingOnlyPackage = null
+                dismissOverlay()
+            },
             onShown = { attached ->
                 if (!attached && overlayMode == OVERLAY_SHIELD) {
                     dismissOverlay()
@@ -575,19 +530,31 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         )
     }
 
+    /**
+     * Safe half-screen test flow.
+     * HOOK (upcoming fullscreen Step 2): bind KEYCODE_BACK on the fullscreen overlay to
+     * call startFloatingWindowCloseFlow(blockedPackage, ForceStopAfterAction.HOME).
+     * Keep FLAG_NOT_FOCUSABLE during this test and whenever pendingForceStop is running
+     * so Settings' App Info / Force Stop dialogs remain interactive behind the overlay.
+     */
     private fun startFloatingWindowCloseFlow(
         blockedPackage: String,
         afterAction: ForceStopAfterAction
     ) {
         MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, blockedPackage)
         val now = SystemClock.elapsedRealtime()
-        pendingForceStop = PendingForceStop(
+        val pending = PendingForceStop(
             targetPackage = blockedPackage,
             afterAction = afterAction,
-            expiresAtMs = now + 3500L
+            expiresAtMs = now + 4000L,
+            ignoreHomeUntilMs = now + 1200L
         )
-        shieldSuppressedUntil = now + 4500L
+        pendingForceStop = pending
+        checkoutInProgress = false
+        shieldSuppressedUntil = now + 5000L
+        floatingOnlyPackage = null
         lastCleanShieldScanMs = 0L
+        finishStrandedLockActivity(blockedPackage)
         val appLabel = blockedAppsCache[blockedPackage]?.appName ?: blockedPackage
         overlayController.showClosingState(
             appLabel = appLabel,
@@ -596,32 +563,60 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 dismissOverlay()
             }
         )
-        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        val timeout = Runnable {
-            if (pendingForceStop != null) completePendingForceStop()
-        }
-        forceStopTimeoutRunnable = timeout
-        mainHandler.postDelayed(timeout, 3600L)
+        clearForceStopHandlers()
 
+        // Step 1: Home first to shrink OEM centered floating windows into a corner mini-box.
+        mainHandler.post {
+            if (pendingForceStop !== pending) return@post
+            pending.ignoreHomeUntilMs = SystemClock.elapsedRealtime() + 1200L
+            try { performGlobalAction(GLOBAL_ACTION_HOME) } catch (_: Throwable) { }
+            // Step 2: after ~350ms, open App Info with the center unobstructed.
+            val launch = Runnable { launchAppInfoIfPending(pending) }
+            forceStopLaunchRunnable = launch
+            mainHandler.postDelayed(launch, 350L)
+            // Retry Force Stop + confirmation every 200ms up to the 4s fail-safe.
+            val poll = object : Runnable {
+                override fun run() {
+                    if (pendingForceStop !== pending) return
+                    handlePendingForceStop()
+                    if (pendingForceStop === pending) {
+                        forceStopPollRunnable = this
+                        mainHandler.postDelayed(this, 200L)
+                    }
+                }
+            }
+            forceStopPollRunnable = poll
+            mainHandler.postDelayed(poll, 450L)
+            val timeout = Runnable {
+                if (pendingForceStop === pending) failPendingForceStop(pending)
+            }
+            forceStopTimeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, 4200L)
+        }
+    }
+
+    private fun launchAppInfoIfPending(pending: PendingForceStop) {
+        if (pendingForceStop !== pending || pending.launchedAppInfo) return
+        pending.launchedAppInfo = true
         val appInfo = Intent(
             Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-            Uri.fromParts("package", blockedPackage, null)
+            Uri.fromParts("package", pending.targetPackage, null)
         ).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_HISTORY)
         try {
             startActivity(appInfo)
         } catch (_: Throwable) {
-            completePendingForceStop()
+            failPendingForceStop(pending)
         }
     }
 
     private fun handlePendingForceStop() {
         val pending = pendingForceStop ?: return
         if (SystemClock.elapsedRealtime() > pending.expiresAtMs) {
-            completePendingForceStop()
+            failPendingForceStop(pending)
             return
         }
         // rootInActiveWindow can point to our own TYPE_ACCESSIBILITY_OVERLAY while it is
-        // visible, so search all Settings windows (App Info + confirm dialog) from
+        // visible, so search every Settings window (App Info + separate alert dialog) from
         // service.windows instead.
         withSettingsWindowRoots { root ->
             var target: AccessibilityNodeInfo? = null
@@ -665,11 +660,25 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
     }
 
+    private fun failPendingForceStop(pending: PendingForceStop) {
+        if (pendingForceStop !== pending) return
+        val now = SystemClock.elapsedRealtime()
+        forceStopCooldownPackage = pending.targetPackage
+        forceStopCooldownUntilMs = now + 4000L
+        shieldSuppressedUntil = now + 4000L
+        cancelPendingForceStop()
+        dismissOverlay()
+        val appLabel = blockedAppsCache[pending.targetPackage]?.appName ?: pending.targetPackage
+        Toast.makeText(
+            this@AppBlockerAccessibilityService,
+            "Could not auto-close $appLabel — tap Force stop manually.",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
     private fun completePendingForceStop() {
         val pending = pendingForceStop ?: return
-        pendingForceStop = null
-        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        forceStopTimeoutRunnable = null
+        cancelPendingForceStop()
         shieldSuppressedUntil = SystemClock.elapsedRealtime() + 3000L
         dismissOverlay()
         when (pending.afterAction) {
@@ -844,6 +853,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private fun dismissOverlay() {
         overlayMode = OVERLAY_NONE
         shieldPackage = null
+        floatingOnlyPackage = null
         graceActive = false
         graceOffendingPackage = null
         FocusSessionCoordinator.graceWarningActive = false
@@ -1100,14 +1110,23 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         expirationJob?.cancel()
         cancelPendingForceStop()
         dismissOverlay()
+        try { unregisterReceiver(checkoutClosedReceiver) } catch (_: Throwable) { }
         serviceScope.cancel()
         super.onDestroy()
     }
 
+    private fun clearForceStopHandlers() {
+        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        forceStopPollRunnable?.let { mainHandler.removeCallbacks(it) }
+        forceStopLaunchRunnable?.let { mainHandler.removeCallbacks(it) }
+        forceStopTimeoutRunnable = null
+        forceStopPollRunnable = null
+        forceStopLaunchRunnable = null
+    }
+
     private fun cancelPendingForceStop() {
         pendingForceStop = null
-        forceStopTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
-        forceStopTimeoutRunnable = null
+        clearForceStopHandlers()
     }
 
     private companion object {
