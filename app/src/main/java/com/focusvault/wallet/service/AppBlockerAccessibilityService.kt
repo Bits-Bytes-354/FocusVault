@@ -219,7 +219,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 stalePackages.forEach { MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, it) }
 
                 val activePkg = currentForegroundPackage
-                if (activePkg != null && activePkg !in blockedAppsCache) {
+                if (activePkg != null && !blockedAppsCache.containsKey(activePkg)) {
                     if (activePkg == overlayCheckoutPackage) {
                         overlayCheckoutOpen = false
                         overlayCheckoutPackage = null
@@ -607,7 +607,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         overlayMode = OVERLAY_SHIELD
         shieldPackage = packageName
         floatingOnlyPackage = packageName
-        lastCleanShieldScanMs = 0L
         overlayController.showFloatingWindowShield(
             blockedPackage = packageName,
             appLabel = appLabel,
@@ -667,15 +666,15 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 if (latestCards.isEmpty()) {
                     selectedCheckoutCardId = 1
                     refreshOverlayCheckout()
-                    return@onSelectCard
+                } else {
+                    val idx = latestCards.indexOfFirst { it.id == currentId }
+                    val next = latestCards[(idx + 1) % latestCards.size]
+                    selectedCheckoutCardId = next.id
+                    serviceScope.launch {
+                        (application as FocusVaultApp).walletRepository.selectCard(next.id)
+                    }
+                    refreshOverlayCheckout()
                 }
-                val idx = latestCards.indexOfFirst { it.id == currentId }
-                val next = latestCards[(idx + 1) % latestCards.size]
-                selectedCheckoutCardId = next.id
-                serviceScope.launch {
-                    (application as FocusVaultApp).walletRepository.selectCard(next.id)
-                }
-                refreshOverlayCheckout()
             },
             onPay = { requestOverlayPayment(pkg, appLabel, ratePerMin) },
             onBack = {
@@ -751,7 +750,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         overlayCheckoutOpen = false
         overlayCheckoutPackage = null
         floatingOnlyPackage = null
-        lastCleanShieldScanMs = 0L
         finishStrandedLockActivity(blockedPackage)
         val appLabel = blockedAppsCache[blockedPackage]?.appName ?: blockedPackage
         overlayController.showClosingState(
