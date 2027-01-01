@@ -63,6 +63,9 @@ class BlockerOverlayController(
     @Volatile
     private var checkoutOuter: FrameLayout? = null
 
+    /** Discards stale posted view rebuilds so rapid tap/flow updates cannot clobber UI. */
+    private var overlayRenderGeneration: Int = 0
+
     private data class ShieldViews(
         val title: TextView,
         val subtitle: TextView,
@@ -83,7 +86,9 @@ class BlockerOverlayController(
         onDismissOverlay: () -> Unit,
         onShown: (Boolean) -> Unit = {}
     ) {
+        val generation = ++overlayRenderGeneration
         handler.post {
+            if (generation != overlayRenderGeneration) return@post
             dismissInternal()
             val ctx = context
             if (ctx == null) {
@@ -210,7 +215,9 @@ class BlockerOverlayController(
         onBack: () -> Unit,
         onDismissOverlay: () -> Unit
     ) {
+        val generation = ++overlayRenderGeneration
         handler.post {
+            if (generation != overlayRenderGeneration) return@post
             val ctx = context
             if (ctx == null) {
                 onDismissOverlay()
@@ -220,6 +227,7 @@ class BlockerOverlayController(
             val maxHeight = (ctx.resources.displayMetrics.heightPixels * 0.45f).toInt()
             val card = checkoutCard ?: LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
             card.removeAllViews()
+            card.isClickable = false
             card.background = cardBackground(ctx, roundedTopOnly = true)
             card.setPadding(pad, pad, pad, pad)
             card.tag = "checkout"
@@ -244,6 +252,7 @@ class BlockerOverlayController(
                 text = "×"
                 textSize = 18f
                 isAllCaps = false
+                isClickable = true
                 setTextColor(Color.parseColor("#8B95A9"))
                 background = null
                 val size = dp(ctx, 32)
@@ -277,6 +286,7 @@ class BlockerOverlayController(
                     "${mins}m",
                     primary = mins == selectedMinutes
                 ).apply {
+                    isClickable = true
                     val lp = LinearLayout.LayoutParams(
                         ViewGroup.LayoutParams.WRAP_CONTENT,
                         ViewGroup.LayoutParams.WRAP_CONTENT
@@ -291,6 +301,7 @@ class BlockerOverlayController(
 
             val cardRow = LinearLayout(ctx).apply {
                 orientation = LinearLayout.HORIZONTAL
+                isClickable = true
                 setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
                 background = cardBackground(ctx, roundedTopOnly = false)
                 setOnClickListener { onSelectCard(selectedCard.id) }
@@ -340,9 +351,12 @@ class BlockerOverlayController(
                 ctx,
                 if (canAfford) "Pay ${EconomyCalculator.formatCredits(totalCost)}" else "Insufficient Credits",
                 primary = true
-            ).apply { isEnabled = canAfford }
+            ).apply {
+                isEnabled = canAfford
+                isClickable = true
+            }
             payButton.setOnClickListener { onPay() }
-            val backButton = actionButton(ctx, "Back", primary = false)
+            val backButton = actionButton(ctx, "Back", primary = false).apply { isClickable = true }
             backButton.setOnClickListener { onBack() }
             val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             actions.addView(payButton, half)
@@ -363,6 +377,15 @@ class BlockerOverlayController(
             val existingWm = attachedWindowManager
             if (overlayView == existingOuter && existingOuter != null && existingWm != null) {
                 checkoutCard = card
+                if (card.parent == null) {
+                    existingOuter.addView(
+                        card,
+                        FrameLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    )
+                }
                 val params = layoutParams(overlayType, WindowManager.LayoutParams.MATCH_PARENT, totalHeight)
                 try {
                     existingWm.updateViewLayout(existingOuter, params)
@@ -393,7 +416,9 @@ class BlockerOverlayController(
         appLabel: String,
         onDismissOverlay: () -> Unit
     ) {
+        val generation = ++overlayRenderGeneration
         handler.post {
+            if (generation != overlayRenderGeneration) return@post
             val views = shieldViews
             if (overlayView != null && views != null) {
                 views.title.text = "Closing app..."
@@ -463,7 +488,9 @@ class BlockerOverlayController(
         onForfeit: () -> Unit,
         onShown: (Boolean) -> Unit = {}
     ) {
+        val generation = ++overlayRenderGeneration
         handler.post {
+            if (generation != overlayRenderGeneration) return@post
             dismissInternal()
             val ctx = context
             if (ctx == null) {
@@ -613,6 +640,7 @@ class BlockerOverlayController(
     }
 
     private fun dismissInternal() {
+        overlayRenderGeneration++
         countdownRunnable?.let { handler.removeCallbacks(it) }
         countdownRunnable = null
         val view = overlayView ?: return
