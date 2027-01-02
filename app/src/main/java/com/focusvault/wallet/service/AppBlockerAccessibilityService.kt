@@ -115,18 +115,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var checkoutErrorMessage: String? = null
 
     @Volatile
-    private var checkoutSubmitting: Boolean = false
-
-    @Volatile
-    private var candidateFloatingPackage: String? = null
-
-    @Volatile
-    private var candidateFloatingSinceMs: Long = 0L
-
-    @Volatile
-    private var floatingCandidatePending: Boolean = false
-
-    @Volatile
     private var latestWalletCredits: Double = 0.0
 
     @Volatile
@@ -158,14 +146,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             val pkg = intent?.getStringExtra(BiometricConfirmActivity.EXTRA_PACKAGE_NAME)
             when (intent?.action) {
                 BiometricConfirmActivity.ACTION_PAYMENT_SUCCEEDED -> {
-                    checkoutSubmitting = false
-                    if (pkg != null) {
-                        val unlockedUntil = intent.getLongExtra(BiometricConfirmActivity.EXTRA_UNLOCKED_UNTIL, 0L)
-                        blockedAppsCache[pkg]?.let { entity ->
-                            blockedAppsCache[pkg] = entity.copy(unlockedUntilElapsedRealtime = unlockedUntil)
-                        }
-                    }
-                    if (pkg == null || pkg == overlayCheckoutPackage || pkg == shieldPackage) {
+                    if (pkg == null || pkg == overlayCheckoutPackage) {
                         overlayCheckoutOpen = false
                         overlayCheckoutPackage = null
                         checkoutErrorMessage = null
@@ -174,17 +155,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                         if (pkg != null) MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, pkg)
                     }
                 }
-                BiometricConfirmActivity.ACTION_PAYMENT_FAILED,
-                BiometricConfirmActivity.ACTION_PAYMENT_CANCELLED -> {
-                    checkoutSubmitting = false
-                    if (overlayCheckoutOpen) {
-                        checkoutErrorMessage = if (intent?.action == BiometricConfirmActivity.ACTION_PAYMENT_FAILED) {
-                            "Payment failed. App remains blocked."
-                        } else {
-                            null
-                        }
-                        refreshOverlayCheckout()
-                    }
+                BiometricConfirmActivity.ACTION_PAYMENT_FAILED -> {
+                    checkoutErrorMessage = "Payment failed. App remains blocked."
+                    refreshOverlayCheckout()
                 }
             }
         }
@@ -194,7 +167,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
     private var forceStopPollRunnable: Runnable? = null
     private var forceStopLaunchRunnable: Runnable? = null
     private var classificationRunnable: Runnable? = null
-    private var floatingSettleRunnable: Runnable? = null
     private var shieldVerifyRunnable: Runnable? = null
     private var tamperTriggerCount: Int = 0
     private var overlayMode: Int = OVERLAY_NONE
@@ -212,7 +184,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val receiverFilter = IntentFilter().apply {
             addAction(BiometricConfirmActivity.ACTION_PAYMENT_SUCCEEDED)
             addAction(BiometricConfirmActivity.ACTION_PAYMENT_FAILED)
-            addAction(BiometricConfirmActivity.ACTION_PAYMENT_CANCELLED)
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -247,19 +218,12 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 list.forEach { blockedAppsCache[it.packageName] = it }
                 stalePackages.forEach { MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, it) }
 
-                // Immediately clear any overlay/paywall for now-unlocked or removed packages.
-                val nowElapsed = SystemClock.elapsedRealtime()
-                val visiblePkgs = setOfNotNull(shieldPackage, overlayCheckoutPackage, floatingOnlyPackage)
-                visiblePkgs.forEach { pkg ->
-                    val entity = blockedAppsCache[pkg]
-                    if (entity == null || nowElapsed < entity.unlockedUntilElapsedRealtime) {
-                        MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, pkg)
+                val activePkg = currentForegroundPackage
+                if (activePkg != null && !blockedAppsCache.containsKey(activePkg)) {
+                    if (activePkg == overlayCheckoutPackage) {
                         overlayCheckoutOpen = false
                         overlayCheckoutPackage = null
-                        checkoutSubmitting = false
-                        candidateFloatingPackage = null
                         dismissOverlay()
-                        finishStrandedLockActivity(pkg)
                     }
                 }
             }
@@ -368,7 +332,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         val now = SystemClock.elapsedRealtime()
         if (now < blocked.unlockedUntilElapsedRealtime) {
             MediaStopper.releaseBlockedPackage(this@AppBlockerAccessibilityService, packageName)
-            dismissOverlayIfForPackage(packageName)
             scheduleExpirationLock(packageName, blocked.unlockedUntilElapsedRealtime)
             return
         }
@@ -380,8 +343,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             overlayCheckoutOpen = false
             overlayCheckoutPackage = null
             floatingOnlyPackage = null
-            floatingCandidatePending = false
-            candidateFloatingPackage = null
             launchLockScreen(packageName, bypassCooldown = true)
             return
         }
@@ -395,49 +356,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
             finishStrandedLockActivity(packageName)
             maybeShowShield(packageName)
-        } else if (floatingCandidatePending) {
-            scheduleFloatingSettleRetry(packageName, 1)
         }
-    }
-
-    /** Guarantees a delayed re-check even if OxygenOS emits no further window events. */
-    private fun scheduleFloatingSettleRetry(packageName: String, attempt: Int) {
-        if (attempt > 3 || pendingForceStop != null || overlayMode == OVERLAY_SHIELD) return
-        floatingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
-        val retry = Runnable {
-            floatingSettleRunnable = null
-            if (pendingForceStop != null || overlayMode == OVERLAY_SHIELD) return@Runnable
-            if (!isCurrentlyLocked(packageName)) return@Runnable
-            val floating = findBlockedFloatingWindow(setOf(packageName))
-            val found = if (floating != null) {
-                try { true } finally { floating.window.recycleSafely() }
-            } else {
-                false
-            }
-            if (found) {
-                MediaStopper.stopTargetedMedia(this@AppBlockerAccessibilityService, packageName)
-                finishStrandedLockActivity(packageName)
-                maybeShowShield(packageName)
-            } else if (floatingCandidatePending) {
-                scheduleFloatingSettleRetry(packageName, attempt + 1)
-            }
-        }
-        floatingSettleRunnable = retry
-        mainHandler.postDelayed(retry, 400L)
-    }
-
-    /** Only packages that are blocked AND not currently inside a paid unlock window. */
-    private fun currentlyLockedPackages(): Set<String> {
-        val now = SystemClock.elapsedRealtime()
-        return blockedAppsCache.entries
-            .filter { it.value.unlockedUntilElapsedRealtime <= now }
-            .map { it.key }
-            .toSet()
-    }
-
-    private fun isCurrentlyLocked(packageName: String): Boolean {
-        val entity = blockedAppsCache[packageName] ?: return false
-        return entity.unlockedUntilElapsedRealtime <= SystemClock.elapsedRealtime()
     }
 
     private fun isBlockLockActive(): Boolean {
@@ -525,19 +444,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     private fun handleWindowScan() {
         if (pendingForceStop != null) return
-        val blockedPackages = currentlyLockedPackages()
-
-        val shieldedPkg = shieldPackage
-        if (shieldedPkg != null && shieldedPkg !in blockedPackages) {
-            dismissOverlayIfForPackage(shieldedPkg)
-            return
-        }
-        if (overlayCheckoutPackage != null && overlayCheckoutPackage !in blockedPackages) {
-            dismissOverlayIfForPackage(overlayCheckoutPackage!!)
-            return
-        }
+        val blockedPackages = blockedAppsCache.keys.toSet()
 
         // Floating -> Maximized fullscreen transition: switch cleanly to LockActivity.
+        val shieldedPkg = shieldPackage
         if (overlayMode == OVERLAY_SHIELD && shieldedPkg != null &&
             shieldedPkg in blockedPackages &&
             !(shieldedPkg == overlayCheckoutPackage && overlayCheckoutOpen) &&
@@ -573,10 +483,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             scheduleShieldVerify()
         } else {
             floatingOnlyPackage = null
-            if (floatingCandidatePending) {
-                val candidate = candidateFloatingPackage ?: blockedPackages.firstOrNull()
-                if (candidate != null) scheduleFloatingSettleRetry(candidate, 1)
-            }
             if (overlayMode == OVERLAY_SHIELD && !overlayCheckoutOpen && !hasTransientSystemWindow()) {
                 // Instant dismissal once service.windows has no floating/PiP window.
                 dismissOverlay()
@@ -637,37 +543,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         if (blockedPackages.isEmpty()) return null
         val allWindows = try { windows } catch (_: Throwable) { null } ?: return null
         var result: FloatingWindowInfo? = null
-        var candidatePkg: String? = null
         try {
             val metrics = resources.displayMetrics
             val minWidth = metrics.widthPixels * 0.92f
             val minHeight = metrics.heightPixels * 0.92f
-            val now = SystemClock.elapsedRealtime()
-
-            // Launcher Overview / Recents or an active Home gesture shows a focused
-            // launcher window above shrinking app cards; never treat those as floating.
-            var launcherOverviewActive = false
-            for (window in allWindows) {
-                try {
-                    val root = window.root ?: continue
-                    val wPkg = try {
-                        root.packageName?.toString()
-                    } finally {
-                        root.recycleSafely()
-                    } ?: continue
-                    // Only a *focused* launcher window means Recents/Overview.
-                    // OxygenOS often leaves the launcher isActive=true behind a freeform window.
-                    if (wPkg in homePackages &&
-                        (try { window.isFocused } catch (_: Throwable) { false })
-                    ) {
-                        launcherOverviewActive = true
-                        break
-                    }
-                } catch (_: Throwable) {
-                    // Ignore individual window read failures.
-                }
-            }
-
             for (window in allWindows) {
                 try {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
@@ -692,27 +571,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                     } catch (_: Throwable) {
                         false
                     }
-                    if (!isPip && !isSmallerThanScreen) continue
-                    if (!isPip) {
-                        if (launcherOverviewActive && !(try { window.isFocused } catch (_: Throwable) { false })) {
-                            continue
-                        }
-                        // Require a stable ~350ms non-PiP small window so Home/Recents
-                        // shrink animations cannot be mistaken for a real floating window.
-                        // Never reset the start timestamp on repeated scans, or continuous
-                        // TYPE_WINDOWS_CHANGED events would starve stability forever.
-                        if (candidateFloatingPackage != pkg) {
-                            candidateFloatingSinceMs = now
-                            candidatePkg = pkg
-                            continue
-                        }
-                        if (now - candidateFloatingSinceMs < 350L) {
-                            candidatePkg = pkg
-                            continue
-                        }
+                    if (isPip || isSmallerThanScreen) {
+                        result = FloatingWindowInfo(window, pkg, bounds)
+                        break
                     }
-                    result = FloatingWindowInfo(window, pkg, bounds)
-                    break
                 } catch (_: Throwable) {
                     // Ignore individual window read failures.
                 }
@@ -720,19 +582,10 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         } finally {
             allWindows.forEach { window -> if (window !== result?.window) window.recycleSafely() }
         }
-        if (candidatePkg == null && result == null) {
-            candidateFloatingPackage = null
-            candidateFloatingSinceMs = 0L
-            floatingCandidatePending = false
-        } else {
-            candidateFloatingPackage = candidatePkg
-            floatingCandidatePending = result == null && candidatePkg != null
-        }
         return result
     }
 
     private fun maybeShowShield(packageName: String) {
-        if (!isCurrentlyLocked(packageName)) return
         if (overlayMode == OVERLAY_GRACE) return
         if (overlayCheckoutOpen) return
         if (packageName == forceStopCooldownPackage &&
@@ -828,19 +681,12 @@ class AppBlockerAccessibilityService : AccessibilityService() {
                 overlayCheckoutOpen = false
                 overlayCheckoutPackage = null
                 checkoutErrorMessage = null
-                checkoutSubmitting = false
-                sendCancelBiometric()
-                // Force a clean transition back to the App Blocked panel.
-                overlayMode = OVERLAY_NONE
-                shieldPackage = null
                 maybeShowShield(pkg)
             },
             onDismissOverlay = {
                 overlayCheckoutOpen = false
                 overlayCheckoutPackage = null
-                checkoutSubmitting = false
                 floatingOnlyPackage = null
-                sendCancelBiometric()
                 dismissOverlay()
             }
         )
@@ -863,8 +709,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
             return
         }
         checkoutErrorMessage = null
-        checkoutSubmitting = true
-        sendCancelBiometric()
         // Overlay stays visible; BiometricConfirmActivity is translucent above it.
         val intent = Intent(this@AppBlockerAccessibilityService, BiometricConfirmActivity::class.java).apply {
             putExtra(BiometricConfirmActivity.EXTRA_PACKAGE_NAME, packageName)
@@ -878,16 +722,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         try {
             startActivity(intent)
         } catch (_: Throwable) {
-            checkoutSubmitting = false
             checkoutErrorMessage = "Could not open confirmation."
             refreshOverlayCheckout()
         }
-    }
-
-    private fun sendCancelBiometric() {
-        val intent = Intent(BiometricConfirmActivity.ACTION_CANCEL_BIOMETRIC)
-            .setPackage(packageName)
-        try { sendBroadcast(intent) } catch (_: Throwable) { }
     }
 
     /**
@@ -912,9 +749,7 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         pendingForceStop = pending
         overlayCheckoutOpen = false
         overlayCheckoutPackage = null
-        checkoutSubmitting = false
         floatingOnlyPackage = null
-        sendCancelBiometric()
         finishStrandedLockActivity(blockedPackage)
         val appLabel = blockedAppsCache[blockedPackage]?.appName ?: blockedPackage
         overlayController.showClosingState(
@@ -1209,16 +1044,6 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun dismissOverlayIfForPackage(packageName: String) {
-        if (shieldPackage == packageName || overlayCheckoutPackage == packageName || floatingOnlyPackage == packageName) {
-            overlayCheckoutOpen = false
-            overlayCheckoutPackage = null
-            checkoutSubmitting = false
-            dismissOverlay()
-            finishStrandedLockActivity(packageName)
-        }
-    }
-
     private fun dismissOverlay() {
         overlayMode = OVERLAY_NONE
         shieldPackage = null
@@ -1226,11 +1051,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
         overlayCheckoutOpen = false
         overlayCheckoutPackage = null
         checkoutErrorMessage = null
-        checkoutSubmitting = false
         graceActive = false
         graceOffendingPackage = null
         FocusSessionCoordinator.graceWarningActive = false
-        sendCancelBiometric()
         overlayController.dismiss()
     }
 
@@ -1494,14 +1317,9 @@ class AppBlockerAccessibilityService : AccessibilityService() {
 
     private fun clearClassificationHandlers() {
         classificationRunnable?.let { mainHandler.removeCallbacks(it) }
-        floatingSettleRunnable?.let { mainHandler.removeCallbacks(it) }
         shieldVerifyRunnable?.let { mainHandler.removeCallbacks(it) }
         classificationRunnable = null
-        floatingSettleRunnable = null
         shieldVerifyRunnable = null
-        floatingCandidatePending = false
-        candidateFloatingPackage = null
-        candidateFloatingSinceMs = 0L
     }
 
     private fun clearForceStopHandlers() {
