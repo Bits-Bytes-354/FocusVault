@@ -117,22 +117,36 @@ object MediaStopper {
             val matching = controllers.filter { it.packageName == blockedPackage }
             if (matching.isEmpty()) return false
 
+            val appCtx = context.applicationContext
             var controlled = false
-            val handler = Handler(Looper.getMainLooper())
             for (controller in matching) {
                 try {
                     controller.transportControls?.pause()
                     controlled = true
-                    handler.postDelayed({
+                    mainHandler.postDelayed({
                         try {
                             val state = controller.playbackState?.state
-                            if (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING) {
+                            if (isPackageGuarded(appCtx, blockedPackage) &&
+                                (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING)
+                            ) {
+                                controller.transportControls?.pause()
+                            }
+                        } catch (_: Throwable) {
+                            // Session may have disappeared.
+                        }
+                    }, 120L)
+                    mainHandler.postDelayed({
+                        try {
+                            val state = controller.playbackState?.state
+                            if (isPackageGuarded(appCtx, blockedPackage) &&
+                                (state == PlaybackState.STATE_PLAYING || state == PlaybackState.STATE_BUFFERING)
+                            ) {
                                 controller.transportControls?.stop()
                             }
                         } catch (_: Throwable) {
                             // Session may have disappeared.
                         }
-                    }, 300L)
+                    }, 350L)
                 } catch (_: Throwable) {
                     // Individual session control failure should not abort others.
                 }
