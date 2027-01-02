@@ -1,6 +1,7 @@
 package com.focusvault.wallet.data.repository
 
 import android.content.Context
+import android.content.Intent
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.room.withTransaction
@@ -401,7 +402,14 @@ class WalletRepository(
                 )
             )
             Result.success(newUnlockedUntil).also {
-                context?.let { ctx -> MediaStopper.releaseBlockedPackage(ctx, packageName) }
+                context?.let { ctx ->
+                    MediaStopper.releaseBlockedPackage(ctx, packageName)
+                    val unlockedIntent = Intent(ACTION_APP_UNLOCKED)
+                        .setPackage(ctx.packageName)
+                        .putExtra(EXTRA_UNLOCKED_PACKAGE, packageName)
+                        .putExtra(EXTRA_UNLOCKED_UNTIL_ELAPSED, newUnlockedUntil)
+                    try { ctx.sendBroadcast(unlockedIntent) } catch (_: Throwable) { }
+                }
             }
         }
     }
@@ -515,5 +523,11 @@ class WalletRepository(
                 )
             }
         }
+    }
+
+    companion object {
+        const val ACTION_APP_UNLOCKED = "com.focusvault.wallet.action.APP_UNLOCKED"
+        const val EXTRA_UNLOCKED_PACKAGE = "extra_unlocked_package"
+        const val EXTRA_UNLOCKED_UNTIL_ELAPSED = "extra_unlocked_until_elapsed"
     }
 }

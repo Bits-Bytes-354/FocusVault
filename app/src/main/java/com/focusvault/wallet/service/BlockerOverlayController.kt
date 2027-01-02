@@ -4,7 +4,9 @@ import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
@@ -12,7 +14,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
@@ -52,22 +53,50 @@ class BlockerOverlayController(
     private var overlayType: Int = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
 
     @Volatile
+    private var lastAttachedHeight: Int = 0
+
+    @Volatile
     private var countdownRunnable: Runnable? = null
 
     @Volatile
     private var shieldViews: ShieldViews? = null
 
     @Volatile
-    private var checkoutCard: LinearLayout? = null
+    private var checkoutViews: CheckoutViews? = null
 
     @Volatile
-    private var checkoutOuter: FrameLayout? = null
+    private var checkoutCallbacks: CheckoutCallbacks? = null
+
+    @Volatile
+    private var currentCheckoutCardId: Int = 1
 
     private data class ShieldViews(
         val title: TextView,
         val subtitle: TextView,
-        val actionButtons: List<Button>,
-        val dismissButton: Button
+        val actionButtons: List<TextView>,
+        val dismissButton: TextView
+    )
+
+    private class CheckoutCallbacks(
+        var onSelectMinutes: (Int) -> Unit,
+        var onSelectCard: (Int) -> Unit,
+        var onPay: () -> Unit,
+        var onBack: () -> Unit,
+        var onDismissOverlay: () -> Unit
+    )
+
+    private data class CheckoutViews(
+        val outer: FrameLayout,
+        val card: LinearLayout,
+        val subtitle: TextView,
+        val chips: Map<Int, TextView>,
+        val cardRow: LinearLayout,
+        val cardTitle: TextView,
+        val cardBalance: TextView,
+        val errorView: TextView,
+        val payButton: TextView,
+        val backButton: TextView,
+        val dismissButton: TextView
     )
 
     private val context: Context?
@@ -94,29 +123,25 @@ class BlockerOverlayController(
             val screenHeight = ctx.resources.displayMetrics.heightPixels
             val maxHeight = (screenHeight * 0.45f).toInt()
 
-            val card = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            card.tag = blockedPackage
-            card.background = cardBackground(ctx, roundedTopOnly = true)
-            card.setPadding(pad, pad, pad, pad)
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                tag = blockedPackage
+                background = cardBackground(ctx, roundedTopOnly = true)
+                setPadding(pad, pad, pad, pad)
+            }
 
-            val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val shieldTitle = titleView(ctx, "App Blocked", 17f, Color.parseColor("#F4F7FB"))
             headerRow.addView(
                 shieldTitle,
                 LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             )
-            val dismissButton = Button(ctx).apply {
-                text = "×"
-                textSize = 18f
-                isAllCaps = false
-                setTextColor(Color.parseColor("#8B95A9"))
-                background = null
-                val size = dp(ctx, 32)
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                setOnClickListener {
-                    dismiss()
-                    onDismissOverlay()
-                }
+            val dismissButton = closeButton(ctx) {
+                dismiss()
+                onDismissOverlay()
             }
             headerRow.addView(dismissButton)
             card.addView(headerRow)
@@ -137,8 +162,9 @@ class BlockerOverlayController(
             )
             card.addView(rateView)
 
-            val unlockButton = actionButton(ctx, "Pay to Unlock", primary = true)
-            unlockButton.setOnClickListener { onUnlock() }
+            val unlockButton = actionButton(ctx, "Pay to Unlock", primary = true).apply {
+                setOnClickListener { onUnlock() }
+            }
             card.addView(
                 unlockButton,
                 LinearLayout.LayoutParams(
@@ -151,10 +177,12 @@ class BlockerOverlayController(
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(ctx, 8), 0, 0)
             }
-            val focusButton = actionButton(ctx, "Start Focus Session", primary = false)
-            focusButton.setOnClickListener { onStartFocus() }
-            val homeButton = actionButton(ctx, "Back to Home", primary = false)
-            homeButton.setOnClickListener { onBackHome() }
+            val focusButton = actionButton(ctx, "Start Focus Session", primary = false).apply {
+                setOnClickListener { onStartFocus() }
+            }
+            val homeButton = actionButton(ctx, "Back to Home", primary = false).apply {
+                setOnClickListener { onBackHome() }
+            }
             val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             secondaryRow.addView(focusButton, half)
             secondaryRow.addView(
@@ -183,18 +211,15 @@ class BlockerOverlayController(
                 dismissButton = dismissButton
             )
 
-            card.measure(
-                View.MeasureSpec.makeMeasureSpec(ctx.resources.displayMetrics.widthPixels - pad * 2, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            )
-            val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
+            val totalHeight = measureCardHeight(ctx, card, pad, maxHeight)
             onShown(attach(outer, fullWidth = true, fixedHeight = totalHeight))
         }
     }
 
     /**
      * In-overlay checkout: keeps the bottom-half (<=45%) shield visible while the
-     * user picks duration, switches cards, and pays. Never hides the overlay itself.
+     * user picks duration, switches cards, and pays. Reuses persistent child views
+     * across refreshes so taps, scroll position, and state updates never drop.
      */
     fun showCheckoutState(
         appLabel: String,
@@ -203,6 +228,7 @@ class BlockerOverlayController(
         cards: List<OverlayCardInfo>,
         selectedCardId: Int,
         selectedMinutes: Int,
+        isSubmitting: Boolean = false,
         errorMessage: String?,
         onSelectMinutes: (Int) -> Unit,
         onSelectCard: (Int) -> Unit,
@@ -218,174 +244,312 @@ class BlockerOverlayController(
             }
             val pad = dp(ctx, 16)
             val maxHeight = (ctx.resources.displayMetrics.heightPixels * 0.45f).toInt()
-            val card = checkoutCard ?: LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            card.removeAllViews()
-            card.background = cardBackground(ctx, roundedTopOnly = true)
-            card.setPadding(pad, pad, pad, pad)
-            card.tag = "checkout"
 
-            val selectedCard = cards.firstOrNull { it.id == selectedCardId }
-                ?: cards.firstOrNull()
-                ?: OverlayCardInfo(1, "Focus Debit", "4092", 1.0)
-            val totalCost = EconomyCalculator.calculateUnlockCost(
-                durationMinutes = selectedMinutes,
-                costPerMinute = ratePerMin,
-                cardRateMultiplier = selectedCard.rateMultiplier
-            )
-            val canAfford = availableCredits >= totalCost
+            val callbacks = checkoutCallbacks ?: CheckoutCallbacks(
+                onSelectMinutes = onSelectMinutes,
+                onSelectCard = onSelectCard,
+                onPay = onPay,
+                onBack = onBack,
+                onDismissOverlay = onDismissOverlay
+            ).also { checkoutCallbacks = it }
+            callbacks.onSelectMinutes = onSelectMinutes
+            callbacks.onSelectCard = onSelectCard
+            callbacks.onPay = onPay
+            callbacks.onBack = onBack
+            callbacks.onDismissOverlay = onDismissOverlay
 
-            val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            headerRow.addView(
-                titleView(ctx, "Checkout", 17f, Color.parseColor("#F4F7FB")).apply {
-                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-                }
-            )
-            val dismissButton = Button(ctx).apply {
-                text = "×"
-                textSize = 18f
-                isAllCaps = false
-                setTextColor(Color.parseColor("#8B95A9"))
-                background = null
-                val size = dp(ctx, 32)
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                setOnClickListener {
-                    dismiss()
-                    onDismissOverlay()
-                }
-            }
-            headerRow.addView(dismissButton)
-            card.addView(headerRow)
-
-            card.addView(
-                subtitleView(
-                    ctx,
-                    "$appLabel • ${EconomyCalculator.formatCredits(ratePerMin)}/min",
-                    Color.parseColor("#8B95A9"),
-                    bold = true,
-                    sizeSp = 14f
-                )
-            )
-
-            val chipScroll = HorizontalScrollView(ctx).apply {
-                isHorizontalScrollBarEnabled = false
-                setPadding(0, dp(ctx, 8), 0, 0)
-            }
-            val chipRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            listOf(1, 5, 15, 30, 60).forEach { mins ->
-                val chip = actionButton(
-                    ctx,
-                    "${mins}m",
-                    primary = mins == selectedMinutes
-                ).apply {
-                    val lp = LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT,
-                        ViewGroup.LayoutParams.WRAP_CONTENT
-                    ).apply { leftMargin = dp(ctx, 6) }
-                    layoutParams = lp
-                    setOnClickListener { onSelectMinutes(mins) }
-                }
-                chipRow.addView(chip)
-            }
-            chipScroll.addView(chipRow)
-            card.addView(chipScroll)
-
-            val cardRow = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(dp(ctx, 10), dp(ctx, 8), dp(ctx, 10), dp(ctx, 8))
-                background = cardBackground(ctx, roundedTopOnly = false)
-                setOnClickListener { onSelectCard(selectedCard.id) }
-            }
-            val cardInfo = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            cardInfo.addView(
-                subtitleView(
-                    ctx,
-                    "${selectedCard.cardName} •••• ${selectedCard.last4} • ${selectedCard.rateMultiplier}x",
-                    Color.parseColor("#F4F7FB"),
-                    bold = true,
-                    sizeSp = 13f
-                ).apply { setPadding(0, 0, 0, 0) }
-            )
-            cardInfo.addView(
-                subtitleView(
-                    ctx,
-                    "Balance: ${EconomyCalculator.formatCredits(availableCredits)}${if (canAfford) "" else " • Insufficient"}",
-                    Color.parseColor(if (canAfford) "#10B981" else "#EF4444"),
-                    sizeSp = 12f
-                )
-            )
-            cardRow.addView(
-                cardInfo,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            )
-            cardRow.addView(subtitleView(ctx, "Switch", Color.parseColor("#8B95A9"), sizeSp = 12f))
-            card.addView(
-                cardRow,
-                LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply { topMargin = dp(ctx, 8) }
-            )
-
-            if (!errorMessage.isNullOrBlank()) {
-                card.addView(
-                    subtitleView(ctx, errorMessage, Color.parseColor("#EF4444"), sizeSp = 12f)
-                )
+            val existing = checkoutViews
+            val views = if (existing != null && overlayView === existing.outer) {
+                existing
+            } else {
+                buildCheckoutViews(ctx, pad, callbacks)
             }
 
-            val actions = LinearLayout(ctx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                setPadding(0, dp(ctx, 8), 0, 0)
-            }
-            val payButton = actionButton(
-                ctx,
-                if (canAfford) "Pay ${EconomyCalculator.formatCredits(totalCost)}" else "Insufficient Credits",
-                primary = true
-            ).apply { isEnabled = canAfford }
-            payButton.setOnClickListener { onPay() }
-            val backButton = actionButton(ctx, "Back", primary = false)
-            backButton.setOnClickListener { onBack() }
-            val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            actions.addView(payButton, half)
-            actions.addView(
-                backButton,
-                LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    leftMargin = dp(ctx, 8)
-                }
+            bindCheckoutViews(
+                ctx = ctx,
+                views = views,
+                appLabel = appLabel,
+                ratePerMin = ratePerMin,
+                availableCredits = availableCredits,
+                cards = cards,
+                selectedCardId = selectedCardId,
+                selectedMinutes = selectedMinutes,
+                isSubmitting = isSubmitting,
+                errorMessage = errorMessage
             )
-            card.addView(actions)
 
-            card.measure(
-                View.MeasureSpec.makeMeasureSpec(ctx.resources.displayMetrics.widthPixels - pad * 2, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            )
-            val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
-            val existingOuter = checkoutOuter
+            val totalHeight = measureCardHeight(ctx, views.card, pad, maxHeight)
             val existingWm = attachedWindowManager
-            if (overlayView == existingOuter && existingOuter != null && existingWm != null) {
-                checkoutCard = card
-                val params = layoutParams(overlayType, WindowManager.LayoutParams.MATCH_PARENT, totalHeight)
-                try {
-                    existingWm.updateViewLayout(existingOuter, params)
-                } catch (_: Throwable) {
-                    // Ignore layout update failures.
+            if (overlayView === views.outer && existingWm != null) {
+                if (totalHeight != lastAttachedHeight && views.outer.isAttachedToWindow) {
+                    val params = layoutParams(overlayType, WindowManager.LayoutParams.MATCH_PARENT, totalHeight)
+                    try {
+                        existingWm.updateViewLayout(views.outer, params)
+                        lastAttachedHeight = totalHeight
+                    } catch (_: Throwable) {
+                        // Ignore layout update failures.
+                    }
                 }
             } else {
                 dismissInternal()
-                val outer = FrameLayout(ctx).apply {
-                    setPadding(pad, 0, pad, dp(ctx, 12))
-                    addView(
-                        card,
-                        FrameLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.WRAP_CONTENT
-                        )
-                    )
-                }
-                checkoutCard = card
-                checkoutOuter = outer
-                attach(outer, fullWidth = true, fixedHeight = totalHeight)
+                checkoutCallbacks = callbacks
+                checkoutViews = views
+                attach(views.outer, fullWidth = true, fixedHeight = totalHeight)
             }
         }
+    }
+
+    private fun buildCheckoutViews(
+        ctx: Context,
+        pad: Int,
+        callbacks: CheckoutCallbacks
+    ): CheckoutViews {
+        val card = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            tag = "checkout"
+            background = cardBackground(ctx, roundedTopOnly = true)
+            setPadding(pad, pad, pad, pad)
+        }
+
+        val headerRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        headerRow.addView(
+            titleView(ctx, "Checkout", 17f, Color.parseColor("#F4F7FB")).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        val dismissButton = closeButton(ctx) {
+            val cb = callbacks.onDismissOverlay
+            dismiss()
+            cb()
+        }
+        headerRow.addView(dismissButton)
+        card.addView(headerRow)
+
+        val subtitle = subtitleView(
+            ctx,
+            "",
+            Color.parseColor("#8B95A9"),
+            bold = true,
+            sizeSp = 13f
+        )
+        card.addView(subtitle)
+
+        val chipScroll = HorizontalScrollView(ctx).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = false
+            setPadding(0, dp(ctx, 10), 0, 0)
+        }
+        val chipRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val chips = LinkedHashMap<Int, TextView>()
+        DURATION_CHIPS.forEachIndexed { index, mins ->
+            val chip = chipButton(ctx, "${mins}m", selected = false).apply {
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    dp(ctx, 38)
+                ).apply {
+                    if (index > 0) leftMargin = dp(ctx, 8)
+                }
+                layoutParams = lp
+                setOnClickListener {
+                    callbacks.onSelectMinutes(mins)
+                }
+            }
+            chips[mins] = chip
+            chipRow.addView(chip)
+        }
+        chipScroll.addView(chipRow)
+        card.addView(chipScroll)
+
+        val cardRow = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+            minimumHeight = dp(ctx, 48)
+            setPadding(dp(ctx, 12), dp(ctx, 10), dp(ctx, 12), dp(ctx, 10))
+            background = cardRowBackground(ctx)
+            setOnClickListener {
+                callbacks.onSelectCard(currentCheckoutCardId)
+            }
+        }
+        val cardInfo = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            isClickable = false
+            isFocusable = false
+        }
+        val cardTitle = subtitleView(
+            ctx,
+            "",
+            Color.parseColor("#F4F7FB"),
+            bold = true,
+            sizeSp = 13f
+        ).apply {
+            setPadding(0, 0, 0, 0)
+            isClickable = false
+        }
+        val cardBalance = subtitleView(
+            ctx,
+            "",
+            Color.parseColor("#10B981"),
+            sizeSp = 12f
+        ).apply {
+            setPadding(0, dp(ctx, 2), 0, 0)
+            isClickable = false
+        }
+        cardInfo.addView(cardTitle)
+        cardInfo.addView(cardBalance)
+        cardRow.addView(
+            cardInfo,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        )
+        val switchLabel = TextView(ctx).apply {
+            text = "Switch"
+            textSize = 12f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#10B981"))
+            isClickable = false
+            isFocusable = false
+            setPadding(dp(ctx, 10), dp(ctx, 5), dp(ctx, 10), dp(ctx, 5))
+            background = roundedDrawable(ctx, Color.parseColor("#162925"), "#10B981", 8)
+        }
+        cardRow.addView(switchLabel)
+        card.addView(
+            cardRow,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(ctx, 10) }
+        )
+
+        val errorView = subtitleView(
+            ctx,
+            "",
+            Color.parseColor("#EF4444"),
+            sizeSp = 12f
+        ).apply {
+            visibility = View.GONE
+            setPadding(0, dp(ctx, 6), 0, 0)
+        }
+        card.addView(errorView)
+
+        val actions = LinearLayout(ctx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(ctx, 10), 0, 0)
+        }
+        val payButton = actionButton(ctx, "", primary = true).apply {
+            setOnClickListener {
+                if (isEnabled) callbacks.onPay()
+            }
+        }
+        val backButton = actionButton(ctx, "Back", primary = false).apply {
+            setOnClickListener {
+                callbacks.onBack()
+            }
+        }
+        val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        actions.addView(payButton, half)
+        actions.addView(
+            backButton,
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(ctx, 8)
+            }
+        )
+        card.addView(actions)
+
+        val outer = FrameLayout(ctx).apply {
+            setPadding(pad, 0, pad, dp(ctx, 12))
+            addView(
+                card,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+        }
+
+        return CheckoutViews(
+            outer = outer,
+            card = card,
+            subtitle = subtitle,
+            chips = chips,
+            cardRow = cardRow,
+            cardTitle = cardTitle,
+            cardBalance = cardBalance,
+            errorView = errorView,
+            payButton = payButton,
+            backButton = backButton,
+            dismissButton = dismissButton
+        )
+    }
+
+    private fun bindCheckoutViews(
+        ctx: Context,
+        views: CheckoutViews,
+        appLabel: String,
+        ratePerMin: Double,
+        availableCredits: Double,
+        cards: List<OverlayCardInfo>,
+        selectedCardId: Int,
+        selectedMinutes: Int,
+        isSubmitting: Boolean,
+        errorMessage: String?
+    ) {
+        val selectedCard = cards.firstOrNull { it.id == selectedCardId }
+            ?: cards.firstOrNull()
+            ?: OverlayCardInfo(1, "Focus Debit", "4092", 1.0)
+        currentCheckoutCardId = selectedCard.id
+
+        val totalCost = EconomyCalculator.calculateUnlockCost(
+            durationMinutes = selectedMinutes,
+            costPerMinute = ratePerMin,
+            cardRateMultiplier = selectedCard.rateMultiplier
+        )
+        val canAfford = availableCredits >= totalCost
+
+        views.subtitle.text = "$appLabel • ${EconomyCalculator.formatCredits(ratePerMin)}/min"
+
+        views.chips.forEach { (mins, chip) ->
+            val selected = mins == selectedMinutes
+            styleChipButton(ctx, chip, selected)
+            chip.isEnabled = !isSubmitting
+            chip.alpha = if (isSubmitting) 0.65f else 1f
+        }
+
+        views.cardTitle.text = "${selectedCard.cardName} •••• ${selectedCard.last4} • ${selectedCard.rateMultiplier}x"
+        views.cardBalance.text = "Balance: ${EconomyCalculator.formatCredits(availableCredits)}${if (canAfford) "" else " • Insufficient"}"
+        views.cardBalance.setTextColor(Color.parseColor(if (canAfford) "#10B981" else "#EF4444"))
+        views.cardRow.isEnabled = !isSubmitting
+        views.cardRow.alpha = if (isSubmitting) 0.65f else 1f
+
+        if (!errorMessage.isNullOrBlank()) {
+            views.errorView.text = errorMessage
+            views.errorView.visibility = View.VISIBLE
+        } else {
+            views.errorView.text = ""
+            views.errorView.visibility = View.GONE
+        }
+
+        val payEnabled = canAfford && !isSubmitting
+        views.payButton.text = when {
+            isSubmitting -> "Confirming..."
+            canAfford -> "Pay ${EconomyCalculator.formatCredits(totalCost)}"
+            else -> "Insufficient Credits"
+        }
+        views.payButton.isEnabled = payEnabled
+        views.payButton.alpha = if (payEnabled) 1f else 0.7f
+        styleActionButton(ctx, views.payButton, primary = payEnabled, danger = false)
+
+        // Back and dismiss always remain enabled so the user can never get trapped.
+        views.backButton.isEnabled = true
+        views.backButton.alpha = 1f
+        views.dismissButton.isEnabled = true
+        views.dismissButton.alpha = 1f
     }
 
     /** Keeps the bottom-half shield visible with a calm "Closing app..." state. */
@@ -398,7 +562,10 @@ class BlockerOverlayController(
             if (overlayView != null && views != null) {
                 views.title.text = "Closing app..."
                 views.subtitle.text = "Closing ${appLabel}..."
-                views.actionButtons.forEach { it.isEnabled = false }
+                views.actionButtons.forEach {
+                    it.isEnabled = false
+                    it.alpha = 0.6f
+                }
                 views.dismissButton.isEnabled = true
                 return@post
             }
@@ -406,25 +573,21 @@ class BlockerOverlayController(
             val ctx = context ?: return@post
             val pad = dp(ctx, 16)
             val maxHeight = (ctx.resources.displayMetrics.heightPixels * 0.45f).toInt()
-            val card = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            card.background = cardBackground(ctx, roundedTopOnly = true)
-            card.setPadding(pad, pad, pad, pad)
+            val card = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBackground(ctx, roundedTopOnly = true)
+                setPadding(pad, pad, pad, pad)
+            }
 
-            val headerRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
+            val headerRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
             val title = titleView(ctx, "Closing app...", 17f, Color.parseColor("#F4F7FB"))
             title.layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            val dismissButton = Button(ctx).apply {
-                text = "×"
-                textSize = 18f
-                isAllCaps = false
-                setTextColor(Color.parseColor("#8B95A9"))
-                background = null
-                val size = dp(ctx, 32)
-                layoutParams = LinearLayout.LayoutParams(size, size)
-                setOnClickListener {
-                    dismiss()
-                    onDismissOverlay()
-                }
+            val dismissButton = closeButton(ctx) {
+                dismiss()
+                onDismissOverlay()
             }
             headerRow.addView(title)
             headerRow.addView(dismissButton)
@@ -448,11 +611,7 @@ class BlockerOverlayController(
                     )
                 )
             }
-            card.measure(
-                View.MeasureSpec.makeMeasureSpec(ctx.resources.displayMetrics.widthPixels - pad * 2, View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
-            )
-            val totalHeight = (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
+            val totalHeight = measureCardHeight(ctx, card, pad, maxHeight)
             attach(outer, fullWidth = true, fixedHeight = totalHeight)
         }
     }
@@ -471,9 +630,11 @@ class BlockerOverlayController(
                 return@post
             }
             val pad = dp(ctx, 16)
-            val root = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
-            root.background = cardBackground(ctx, roundedTopOnly = true)
-            root.setPadding(pad, pad, pad, pad)
+            val root = LinearLayout(ctx).apply {
+                orientation = LinearLayout.VERTICAL
+                background = cardBackground(ctx, roundedTopOnly = true)
+                setPadding(pad, pad, pad, pad)
+            }
 
             root.addView(titleView(ctx, "Unallowed App Opened", 18f, Color.parseColor("#F59E0B")))
             val body = subtitleView(
@@ -487,15 +648,17 @@ class BlockerOverlayController(
                 orientation = LinearLayout.HORIZONTAL
                 setPadding(0, dp(ctx, 12), 0, 0)
             }
-            val goBackButton = actionButton(ctx, "Return to Focus Session", primary = true)
-            goBackButton.setOnClickListener {
-                dismiss()
-                onGoBack()
+            val goBackButton = actionButton(ctx, "Return to Focus Session", primary = true).apply {
+                setOnClickListener {
+                    dismiss()
+                    onGoBack()
+                }
             }
-            val forfeitButton = actionButton(ctx, "Forfeit & Continue", primary = false, danger = true)
-            forfeitButton.setOnClickListener {
-                dismiss()
-                onForfeit()
+            val forfeitButton = actionButton(ctx, "Forfeit & Continue", primary = false, danger = true).apply {
+                setOnClickListener {
+                    dismiss()
+                    onForfeit()
+                }
             }
             val half = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             actions.addView(goBackButton, half)
@@ -546,7 +709,26 @@ class BlockerOverlayController(
         handler.post { dismissInternal() }
     }
 
+    fun dismissImmediately() {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dismissInternal()
+        } else {
+            handler.post { dismissInternal() }
+        }
+    }
+
     fun isShowing(): Boolean = overlayView != null
+
+    private fun measureCardHeight(ctx: Context, card: View, pad: Int, maxHeight: Int): Int {
+        card.measure(
+            View.MeasureSpec.makeMeasureSpec(
+                (ctx.resources.displayMetrics.widthPixels - pad * 2).coerceAtLeast(1),
+                View.MeasureSpec.EXACTLY
+            ),
+            View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+        )
+        return (card.measuredHeight + pad + dp(ctx, 12)).coerceAtMost(maxHeight)
+    }
 
     private fun attach(
         view: View,
@@ -572,6 +754,7 @@ class BlockerOverlayController(
                     overlayView = view
                     attachedWindowManager = serviceWm
                     overlayType = WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY
+                    lastAttachedHeight = height
                     return true
                 } catch (_: Throwable) {
                     // Fall through to TYPE_APPLICATION_OVERLAY.
@@ -591,6 +774,7 @@ class BlockerOverlayController(
             overlayView = view
             attachedWindowManager = appWm
             overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            lastAttachedHeight = height
             true
         } catch (_: Throwable) {
             false
@@ -615,14 +799,15 @@ class BlockerOverlayController(
     private fun dismissInternal() {
         countdownRunnable?.let { handler.removeCallbacks(it) }
         countdownRunnable = null
-        val view = overlayView ?: return
-        val wm = attachedWindowManager ?: return
+        val view = overlayView
+        val wm = attachedWindowManager
         overlayView = null
         attachedWindowManager = null
+        lastAttachedHeight = 0
         shieldViews = null
-        checkoutCard = null
-        checkoutOuter = null
-        if (view.isAttachedToWindow) {
+        checkoutViews = null
+        checkoutCallbacks = null
+        if (view != null && wm != null && view.isAttachedToWindow) {
             try {
                 wm.removeView(view)
             } catch (_: IllegalArgumentException) {
@@ -646,12 +831,33 @@ class BlockerOverlayController(
             setStroke(1, Color.parseColor("#263044"))
         }
 
+    private fun cardRowBackground(ctx: Context): StateListDrawable {
+        val normal = roundedDrawable(ctx, Color.parseColor("#161D2B"), "#263044", 12)
+        val pressed = roundedDrawable(ctx, Color.parseColor("#202B3F"), "#10B981", 12)
+        return StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
+    }
+
+    private fun roundedDrawable(
+        ctx: Context,
+        fillColor: Int,
+        strokeColorHex: String,
+        radiusDp: Int
+    ): GradientDrawable = GradientDrawable().apply {
+        shape = GradientDrawable.RECTANGLE
+        cornerRadius = dp(ctx, radiusDp).toFloat()
+        setColor(fillColor)
+        setStroke(1, Color.parseColor(strokeColorHex))
+    }
+
     private fun titleView(ctx: Context, text: String, sizeSp: Float, color: Int): TextView =
         TextView(ctx).apply {
             this.text = text
             textSize = sizeSp
             setTextColor(color)
-            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            typeface = Typeface.DEFAULT_BOLD
         }
 
     private fun subtitleView(
@@ -664,9 +870,62 @@ class BlockerOverlayController(
         this.text = text
         textSize = sizeSp
         setTextColor(color)
-        if (bold) typeface = android.graphics.Typeface.DEFAULT_BOLD
+        if (bold) typeface = Typeface.DEFAULT_BOLD
         val spacing = dp(ctx, 6)
         setPadding(0, spacing, 0, 0)
+    }
+
+    private fun closeButton(ctx: Context, onClick: () -> Unit): TextView = TextView(ctx).apply {
+        text = "×"
+        textSize = 20f
+        gravity = Gravity.CENTER
+        isClickable = true
+        isFocusable = true
+        contentDescription = "Dismiss overlay"
+        setTextColor(Color.parseColor("#8B95A9"))
+        val normal = roundedDrawable(ctx, Color.TRANSPARENT, "#00000000", 20)
+        val pressed = roundedDrawable(ctx, Color.parseColor("#263044"), "#263044", 20)
+        background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
+        val size = dp(ctx, 40)
+        layoutParams = LinearLayout.LayoutParams(size, size)
+        setPadding(0, 0, 0, 0)
+        setOnClickListener { onClick() }
+    }
+
+    private fun chipButton(ctx: Context, label: String, selected: Boolean): TextView =
+        TextView(ctx).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = true
+            minWidth = dp(ctx, 52)
+            setPadding(dp(ctx, 14), dp(ctx, 6), dp(ctx, 14), dp(ctx, 6))
+            styleChipButton(ctx, this, selected)
+        }
+
+    private fun styleChipButton(ctx: Context, view: TextView, selected: Boolean) {
+        view.setTextColor(Color.parseColor(if (selected) "#0B0E14" else "#F4F7FB"))
+        view.typeface = if (selected) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        val normal = roundedDrawable(
+            ctx,
+            Color.parseColor(if (selected) "#10B981" else "#1A2130"),
+            if (selected) "#10B981" else "#263044",
+            10
+        )
+        val pressed = roundedDrawable(
+            ctx,
+            Color.parseColor(if (selected) "#0D9B6C" else "#283348"),
+            if (selected) "#10B981" else "#3B4A66",
+            10
+        )
+        view.background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
+        }
     }
 
     private fun actionButton(
@@ -674,35 +933,52 @@ class BlockerOverlayController(
         text: String,
         primary: Boolean,
         danger: Boolean = false
-    ): Button = Button(ctx).apply {
+    ): TextView = TextView(ctx).apply {
         this.text = text
-        textSize = 12f
-        isAllCaps = false
+        textSize = 13f
+        gravity = Gravity.CENTER
+        isClickable = true
+        isFocusable = true
+        minimumHeight = dp(ctx, 44)
+        setPadding(dp(ctx, 10), dp(ctx, 10), dp(ctx, 10), dp(ctx, 10))
+        styleActionButton(ctx, this, primary, danger)
+    }
+
+    private fun styleActionButton(
+        ctx: Context,
+        view: TextView,
+        primary: Boolean,
+        danger: Boolean
+    ) {
         val textColor = when {
             primary -> "#0B0E14"
             danger -> "#EF4444"
             else -> "#F4F7FB"
         }
-        setTextColor(Color.parseColor(textColor))
-        background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(ctx, 10).toFloat()
-            setColor(
-                Color.parseColor(
-                    when {
-                        primary -> "#10B981"
-                        danger -> "#1A2130"
-                        else -> "#1A2130"
-                    }
-                )
-            )
-            setStroke(1, Color.parseColor(if (danger) "#EF4444" else "#263044"))
+        view.setTextColor(Color.parseColor(textColor))
+        view.typeface = if (primary) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+        val normal = roundedDrawable(
+            ctx,
+            Color.parseColor(if (primary) "#10B981" else "#1A2130"),
+            if (danger) "#EF4444" else if (primary) "#10B981" else "#263044",
+            10
+        )
+        val pressed = roundedDrawable(
+            ctx,
+            Color.parseColor(if (primary) "#0D9B6C" else "#283348"),
+            if (danger) "#EF4444" else if (primary) "#10B981" else "#3B4A66",
+            10
+        )
+        view.background = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_pressed), pressed)
+            addState(intArrayOf(), normal)
         }
-        val padH = dp(ctx, 8)
-        val padV = dp(ctx, 9)
-        setPadding(padH, padV, padH, padV)
     }
 
     private fun dp(ctx: Context, value: Int): Int =
         (value * ctx.resources.displayMetrics.density).toInt()
+
+    private companion object {
+        val DURATION_CHIPS = listOf(1, 5, 15, 30, 60)
+    }
 }
