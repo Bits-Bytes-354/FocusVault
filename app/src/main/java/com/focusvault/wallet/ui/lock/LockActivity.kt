@@ -1,9 +1,11 @@
 package com.focusvault.wallet.ui.lock
 
+import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -159,6 +161,9 @@ class LockActivity : FragmentActivity() {
         val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME).orEmpty()
         if (pkg.isNotBlank()) {
             targetPackageState.value = pkg
+            // Immediately pause any resumed playback if the blocked app pushed a new activity.
+            MediaStopper.guardBlockedPackage(this, pkg)
+            MediaStopper.stopTargetedMedia(this, pkg)
         }
         if (intent.getBooleanExtra(EXTRA_OPEN_CHECKOUT_IMMEDIATELY, false)) {
             openCheckoutState.value = true
@@ -166,12 +171,27 @@ class LockActivity : FragmentActivity() {
     }
 
     private fun goToDeviceHome() {
+        val pkg = targetPackageState.value
+        val exitNotice = Intent(ACTION_PAYWALL_EXIT_HOME)
+            .setPackage(packageName)
+            .putExtra(EXTRA_PACKAGE_NAME, pkg)
+        try { sendBroadcast(exitNotice) } catch (_: Throwable) { }
         val homeIntent = Intent(Intent.ACTION_MAIN).apply {
             addCategory(Intent.CATEGORY_HOME)
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
         }
         startActivity(homeIntent)
-        finish()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(Activity.OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            @Suppress("DEPRECATION")
+            overridePendingTransition(0, 0)
+        }
+        try {
+            finishAndRemoveTask()
+        } catch (_: Throwable) {
+            finish()
+        }
     }
 
     private fun openFocusTab() {
@@ -211,6 +231,7 @@ class LockActivity : FragmentActivity() {
 
         const val ACTION_FINISH_PAYWALL = "com.focusvault.wallet.action.FINISH_PAYWALL"
         const val ACTION_CHECKOUT_CLOSED = "com.focusvault.wallet.action.CHECKOUT_CLOSED"
+        const val ACTION_PAYWALL_EXIT_HOME = "com.focusvault.wallet.action.PAYWALL_EXIT_HOME"
     }
 }
 
@@ -246,7 +267,12 @@ private fun LockScreenContent(
     }
 
     BackHandler(enabled = true) {
-        onGoHome()
+        if (showCheckoutSheet) {
+            showCheckoutSheet = false
+            onCheckoutClosed()
+        } else {
+            onGoHome()
+        }
     }
 
     if (wallet == null || (blockedAppFromDb == null && fallbackLabel == null)) {
